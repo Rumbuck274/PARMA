@@ -154,6 +154,58 @@
       gap: 10px;
     }
 
+    .welcome-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: var(--radius);
+      padding: 8px 11px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .welcome-card summary {
+      cursor: pointer;
+      color: var(--text);
+      font-weight: 600;
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .welcome-card summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .welcome-card summary::after {
+      content: "Hide";
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    .welcome-card:not([open]) summary::after {
+      content: "Show";
+    }
+
+    .welcome-card p {
+      margin: 6px 0;
+    }
+
+    .welcome-card ul {
+      margin: 4px 0 6px 0;
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .welcome-card strong {
+      color: var(--text);
+    }
+
     .transcript {
       display: flex;
       flex-direction: column;
@@ -441,6 +493,25 @@
     </div>
 
     <main class="main-scroll">
+      <details class="welcome-card" open aria-label="PARMA Quick Guide">
+        <summary>PARMA Quick Guide &amp; Key Features</summary>
+        <p>
+          PARMA is your local-key parametric CAD coworker inside Autodesk Fusion. It never runs
+          <code>exec()</code>/<code>eval()</code> on AI output—every proposal is a schema-validated JSON plan
+          using <strong>39 allowlisted CAD actions</strong> linked to named User Parameters on the native timeline.
+        </p>
+        <ul>
+          <li><strong>Parametric Modelling &amp; Planes:</strong> User Parameters, Sub-Components, all 8 Fusion construction planes, full 2D sketching (rectangle, circle, line loop, slot, polygon, arc, text, project, dimension), Extrude, Revolve, Shell, Loft, Sweep, Hole, Mirror, Circular/Rectangular Patterns, Split Body, Fillet, and Chamfer.</li>
+          <li><strong>Guided Mode &amp; Check My Model:</strong> Tick <em>Guided Mode</em> to see exact Fusion toolbar paths and teaching notes on every step, build it yourself, then click <em>Check My Model</em> for live timeline feedback.</li>
+          <li><strong>Split to Printer (Feature-Aligned):</strong> Measures your model against 10 curated printer beds (or a custom bed) and 6 material profiles (PLA, PETG, ABS/ASA, TPU, Nylon/PA-CF, Resin) to plan click-together joinery and engraved <code>A1 ↔ A1</code> mating labels.</li>
+          <li><strong>Mesh to Solid (STL / OBJ):</strong> Analyses external Binary/ASCII <code>.stl</code> or <code>.obj</code> files (or an active Fusion MeshBody) for metric bounds, planes, holes/bosses, and Z-slices to rebuild meshes into parametric solids.</li>
+          <li><strong>Review, DFM &amp; Tools:</strong> One-click <em>DFM / Print Check</em>, <em>Review Only</em> mode, metric clearance presets, <em>Check Interference</em>, <em>Mass &amp; Volume</em>, secret-guarded Design Notes, Ghost Preview, STL/STEP/DXF export, Standalone Script export, and 21 built-in AI providers (cloud &amp; local Ollama/LM Studio).</li>
+        </ul>
+        <p>
+          <strong>Full walkthrough &amp; renders:</strong> Open <code>PARMA_How_To_Guide.pdf</code> in the PARMA repository for the illustrated 15-page guide and step-by-step dual cupholder walkthrough.
+        </p>
+      </details>
+
       <section id="transcript" class="transcript" aria-live="polite"></section>
 
       <section id="planCard" class="plan-card" hidden aria-label="Proposed Parametric Plan">
