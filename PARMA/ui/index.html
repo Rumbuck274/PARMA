@@ -289,6 +289,24 @@
       border-left: 3px solid var(--danger);
     }
 
+    .step-explanation {
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .step-menu {
+      display: inline-block;
+      margin-top: 3px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 10px;
+      color: #93c5fd;
+    }
+
     .plan-actions {
       display: flex;
       flex-wrap: wrap;
@@ -413,6 +431,8 @@
       <button type="button" id="massVolBtn">Mass &amp; Volume</button>
       <button type="button" id="noteBtn">Save Design Note</button>
       <button type="button" id="meshToSolidBtn" title="Analyse an external .stl/.obj mesh or Fusion MeshBody and rebuild it as a parametric solid">Mesh to Solid</button>
+      <button type="button" id="splitPrinterBtn" title="Split model sensibly along feature lines for your 3D printer & material with click-together joinery and A1/A2 labels">Split to Printer</button>
+      <button type="button" id="dfmBtn" title="One-click Design for Manufacturing & 3D-printability audit">DFM / Print Check</button>
       <button type="button" id="exportStlBtn">Export STL</button>
       <button type="button" id="exportStepBtn">Export STEP</button>
       <button type="button" id="exportDxfBtn">Export DXF</button>
@@ -456,6 +476,7 @@
           <button type="button" id="previewBtn">Preview Ghost</button>
           <button type="button" id="nextStepBtn">Run Next Step</button>
           <button type="button" id="applyAllBtn" class="primary">Apply All</button>
+          <button type="button" id="checkMyModelBtn" title="Guided Mode: build the step yourself in Fusion, then ask PARMA to verify your timeline">Check My Model</button>
           <button type="button" id="cancelPlanBtn" class="danger">Cancel</button>
         </div>
       </section>
@@ -467,6 +488,10 @@
         <label>
           <input type="checkbox" id="reviewOnlyToggle" />
           Review Only
+        </label>
+        <label title="Show exact Fusion toolbar paths on every step so you can build the part yourself and click Check My Model">
+          <input type="checkbox" id="guidedModeToggle" />
+          Guided Mode
         </label>
         <label>
           <input type="checkbox" id="includeSummaryToggle" />
@@ -570,6 +595,59 @@
     </form>
   </dialog>
 
+  <!-- Split to Printer Modal Dialog -->
+  <dialog id="printerSplitDialog" closedby="any" aria-labelledby="printerSplitTitle">
+    <h1 id="printerSplitTitle">Split to 3D Printer (Feature-Aligned)</h1>
+    <p class="hint">
+      PARMA assesses your model against your printer bed and material so splits follow sensible feature lines
+      (not blind bounding-box cuts), adds click-together joinery, and labels mating faces (A1 ↔ A1, A2 ↔ A2).
+    </p>
+    <form id="printerSplitForm" method="dialog">
+      <div class="field">
+        <label for="printerSelect">3D Printer</label>
+        <select id="printerSelect"></select>
+      </div>
+      <div id="customBedRow" class="field" hidden>
+        <label>Custom Bed Size (X × Y × Z in mm)</label>
+        <div style="display:flex; gap:6px;">
+          <input id="customBedX" type="number" placeholder="X mm" value="220" style="width:33%;" />
+          <input id="customBedY" type="number" placeholder="Y mm" value="220" style="width:33%;" />
+          <input id="customBedZ" type="number" placeholder="Z mm" value="250" style="width:33%;" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="materialSelect">Filament / Resin Material</label>
+        <select id="materialSelect"></select>
+        <div id="materialGuidance" class="hint"></div>
+      </div>
+      <div class="field">
+        <label for="joinerySelect">Interlocking Joinery Style</label>
+        <select id="joinerySelect">
+          <option value="auto" selected>Auto (AI chooses best per seam &amp; material)</option>
+          <option value="tabs_and_slots">Tabs &amp; Slots (click-together)</option>
+          <option value="dovetail">Interlocking Dovetail</option>
+          <option value="alignment_pins">Alignment Pins &amp; Sockets</option>
+          <option value="stepped_lap">Stepped Lap Seam (high glue area)</option>
+          <option value="bolted_flange">Bolted Flange (ISO M3/M4/M5)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; color:var(--text);">
+          <input type="checkbox" id="labelFacesToggle" checked />
+          Engrave mating face labels (A1 ↔ A1, A2 ↔ A2) where position suits
+        </label>
+      </div>
+      <div class="field">
+        <label for="splitNotesInput">Seam &amp; Load Notes (optional)</label>
+        <textarea id="splitNotesInput" rows="3" placeholder="e.g. Keep the top display bezel intact; hide seams along the side ribs."></textarea>
+      </div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel">Cancel</button>
+        <button type="button" id="runPrinterSplitBtn" class="primary">Analyse &amp; Plan Split</button>
+      </div>
+    </form>
+  </dialog>
+
   <script>
     (function () {
       "use strict";
@@ -579,6 +657,7 @@
         config: {},
         providers: [],
         presets: [],
+        printerOptions: { printers: [], materials: [] },
         stagedPlan: null,
         completedStepCount: 0,
         selection: [],
@@ -599,6 +678,7 @@
         promptInput: document.getElementById("promptInput"),
         sendBtn: document.getElementById("sendBtn"),
         reviewOnlyToggle: document.getElementById("reviewOnlyToggle"),
+        guidedModeToggle: document.getElementById("guidedModeToggle"),
         includeSummaryToggle: document.getElementById("includeSummaryToggle"),
         attachScreenshotToggle: document.getElementById("attachScreenshotToggle"),
         selectionBadge: document.getElementById("selectionBadge"),
@@ -613,6 +693,17 @@
         meshFilePathInput: document.getElementById("meshFilePathInput"),
         meshUnitSelect: document.getElementById("meshUnitSelect"),
         meshNotesInput: document.getElementById("meshNotesInput"),
+        printerSplitDialog: document.getElementById("printerSplitDialog"),
+        printerSelect: document.getElementById("printerSelect"),
+        customBedRow: document.getElementById("customBedRow"),
+        customBedX: document.getElementById("customBedX"),
+        customBedY: document.getElementById("customBedY"),
+        customBedZ: document.getElementById("customBedZ"),
+        materialSelect: document.getElementById("materialSelect"),
+        materialGuidance: document.getElementById("materialGuidance"),
+        joinerySelect: document.getElementById("joinerySelect"),
+        labelFacesToggle: document.getElementById("labelFacesToggle"),
+        splitNotesInput: document.getElementById("splitNotesInput"),
       };
 
       // Light-dismiss fallback for Fusion's embedded Qt WebEngine if it lacks native
@@ -894,6 +985,12 @@
           const titleDiv = document.createElement("div");
           titleDiv.textContent = step.label + " (" + step.action + ")";
           li.appendChild(titleDiv);
+          if (step.fusion_menu && el.guidedModeToggle.checked) {
+            const menuSpan = document.createElement("span");
+            menuSpan.className = "step-menu";
+            menuSpan.textContent = "Fusion: " + step.fusion_menu;
+            li.appendChild(menuSpan);
+          }
           if (step.explanation) {
             const expDiv = document.createElement("div");
             expDiv.className = "step-explanation";
@@ -1230,6 +1327,110 @@
         runMeshAnalysis("file", true);
       });
 
+      // Split to Printer modal population and submission handlers.
+      function renderPrinterAndMaterialOptions() {
+        const printers = (state.printerOptions && state.printerOptions.printers) || [];
+        const materials = (state.printerOptions && state.printerOptions.materials) || [];
+
+        const pOpts = printers.map((p) => {
+          const opt = document.createElement("option");
+          opt.value = p.id;
+          opt.textContent = p.name + " (" + p.bed_x_mm + " × " + p.bed_y_mm + " × " + p.bed_z_mm + " mm)";
+          return opt;
+        });
+        el.printerSelect.replaceChildren(...pOpts);
+        if (printers.some((p) => p.id === "bambu_x1c_p1s_a1")) {
+          el.printerSelect.value = "bambu_x1c_p1s_a1";
+        }
+
+        const mOpts = materials.map((m) => {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          opt.textContent = m.name + " (clearance: " + m.joint_clearance_mm + " mm)";
+          return opt;
+        });
+        el.materialSelect.replaceChildren(...mOpts);
+        updateMaterialGuidance();
+        el.customBedRow.hidden = el.printerSelect.value !== "custom";
+      }
+
+      function updateMaterialGuidance() {
+        const materials = (state.printerOptions && state.printerOptions.materials) || [];
+        const mat = materials.find((m) => m.id === el.materialSelect.value);
+        el.materialGuidance.textContent = mat
+          ? ("Recommended joinery: " + mat.recommended_joinery + " " + mat.notes)
+          : "";
+      }
+
+      el.printerSelect.addEventListener("change", () => {
+        el.customBedRow.hidden = el.printerSelect.value !== "custom";
+      });
+      el.materialSelect.addEventListener("change", updateMaterialGuidance);
+
+      document.getElementById("splitPrinterBtn").addEventListener("click", () => {
+        renderPrinterAndMaterialOptions();
+        el.printerSplitDialog.showModal();
+      });
+
+      document.getElementById("runPrinterSplitBtn").addEventListener("click", () => {
+        const payload = {
+          printer_id: el.printerSelect.value || "bambu_x1c_p1s_a1",
+          material_id: el.materialSelect.value || "PLA",
+          joinery_style: el.joinerySelect.value || "auto",
+          label_faces: el.labelFacesToggle.checked,
+          notes: el.splitNotesInput.value.trim(),
+          provider_id: el.providerSelect.value,
+          review_only: el.reviewOnlyToggle.checked,
+        };
+        if (payload.printer_id === "custom") {
+          payload.custom_bed_mm = {
+            x: Number(el.customBedX.value) || 220,
+            y: Number(el.customBedY.value) || 220,
+            z: Number(el.customBedZ.value) || 250,
+          };
+        }
+        el.sendBtn.disabled = true;
+        sendToFusion("split_to_printer", payload).then((res) => {
+          if (res.ok) {
+            addMessage("system", res.message || "Planning printer split...");
+            el.printerSplitDialog.close();
+          } else {
+            el.sendBtn.disabled = false;
+            addMessage("error", res.error || "Could not assess model for printer splitting.");
+          }
+        });
+      });
+
+      // One-click DFM & 3D-printability audit.
+      document.getElementById("dfmBtn").addEventListener("click", () => {
+        el.sendBtn.disabled = true;
+        sendToFusion("dfm_review", { provider_id: el.providerSelect.value }).then((res) => {
+          if (res.ok) {
+            addMessage("system", "Running DFM & 3D-printability review...");
+          } else {
+            el.sendBtn.disabled = false;
+            addMessage("error", res.error || "Could not start DFM review.");
+          }
+        });
+      });
+
+      // Guided "Build It Yourself" Mode toggle and Check My Model coach.
+      el.guidedModeToggle.addEventListener("change", renderPlanCard);
+      document.getElementById("checkMyModelBtn").addEventListener("click", () => {
+        el.sendBtn.disabled = true;
+        sendToFusion("check_my_model", {
+          provider_id: el.providerSelect.value,
+          completed_step_count: state.completedStepCount,
+        }).then((res) => {
+          if (res.ok) {
+            addMessage("system", "Inspecting your live Fusion timeline and parameters for Guided Mode feedback...");
+          } else {
+            el.sendBtn.disabled = false;
+            addMessage("error", res.error || "Could not inspect model.");
+          }
+        });
+      });
+
       document.getElementById("exportStlBtn").addEventListener("click", () => {
         sendToFusion("export_file", { format: "stl" }).then((res) => addMessage(res.ok ? "system" : "error", res.message || res.error));
       });
@@ -1255,6 +1456,7 @@
           state.config = res.state.config || {};
           state.providers = res.state.providers || [];
           state.presets = res.state.presets || [];
+          state.printerOptions = res.state.printer_options || { printers: [], materials: [] };
           state.stagedPlan = res.state.staged_plan || null;
 
           // Apply saved default toggle preferences from ~/.parma/config.json.

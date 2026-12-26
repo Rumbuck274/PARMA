@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 MUTATING_ACTIONS = frozenset(
     {
         "upsert_parameter",
+        "create_component",
         "create_offset_plane",
         "create_plane_at_angle",
         "create_tangent_plane",
@@ -28,8 +29,22 @@ MUTATING_ACTIONS = frozenset(
         "sketch_rectangle_centred",
         "sketch_circle",
         "sketch_line_loop",
+        "sketch_slot",
+        "sketch_polygon",
+        "sketch_arc",
+        "sketch_text",
+        "project_geometry",
         "add_distance_dimension",
         "extrude_profile",
+        "revolve_profile",
+        "shell_body",
+        "loft_profiles",
+        "sweep_profile",
+        "create_hole",
+        "mirror_features",
+        "pattern_circular",
+        "pattern_rectangular",
+        "split_body",
         "fillet_edges",
         "chamfer_edges",
     }
@@ -50,6 +65,49 @@ NON_MUTATING_ACTIONS = frozenset(
 
 # Complete allowlist of actions accepted by ParametricBuilder.
 ALLOWED_ACTIONS = MUTATING_ACTIONS | NON_MUTATING_ACTIONS
+
+# Human-readable Autodesk Fusion toolbar paths for Guided "Build It Yourself" Mode.
+FUSION_MENU_HINTS: Dict[str, str] = {
+    "upsert_parameter": "Modify → Change Parameters (fx)",
+    "create_component": "Assemble → New Component",
+    "create_offset_plane": "Construct → Offset Plane",
+    "create_plane_at_angle": "Construct → Plane at Angle",
+    "create_tangent_plane": "Construct → Tangent Plane",
+    "create_midplane": "Construct → Midplane",
+    "create_plane_through_two_edges": "Construct → Plane Through Two Edges",
+    "create_plane_through_three_points": "Construct → Plane Through Three Points",
+    "create_tangent_plane_at_point": "Construct → Tangent Plane at Point",
+    "create_plane_along_path": "Construct → Plane Along Path",
+    "create_sketch": "Create → Create Sketch",
+    "sketch_rectangle_centred": "Sketch → Create → Rectangle → Center Rectangle",
+    "sketch_circle": "Sketch → Create → Circle → Center Diameter Circle (C)",
+    "sketch_line_loop": "Sketch → Create → Line (L)",
+    "sketch_slot": "Sketch → Create → Slot → Center to Center Slot",
+    "sketch_polygon": "Sketch → Create → Polygon → Circumscribed Polygon",
+    "sketch_arc": "Sketch → Create → Arc → Center Point Arc",
+    "sketch_text": "Sketch → Create → Text",
+    "project_geometry": "Sketch → Create → Project / Include → Project (P)",
+    "add_distance_dimension": "Sketch → Create → Sketch Dimension (D)",
+    "extrude_profile": "Solid → Create → Extrude (E)",
+    "revolve_profile": "Solid → Create → Revolve",
+    "shell_body": "Solid → Modify → Shell",
+    "loft_profiles": "Solid → Create → Loft",
+    "sweep_profile": "Solid → Create → Sweep",
+    "create_hole": "Solid → Create → Hole (H)",
+    "mirror_features": "Solid → Create → Mirror",
+    "pattern_circular": "Solid → Create → Pattern → Circular Pattern",
+    "pattern_rectangular": "Solid → Create → Pattern → Rectangular Pattern",
+    "split_body": "Solid → Modify → Split Body",
+    "fillet_edges": "Solid → Modify → Fillet (F)",
+    "chamfer_edges": "Solid → Modify → Chamfer",
+    "export_stl": "File → Export → STL / Save As Mesh",
+    "export_step": "File → Export → STEP",
+    "export_sketch_dxf": "Browser → Right-click Sketch → Save As DXF",
+    "read_model_summary": "Inspect → Browser & Timeline",
+    "check_interference": "Inspect → Interference",
+    "get_physical_properties": "Browser → Right-click Body → Properties",
+    "analyze_mesh_file": "Mesh → Insert Mesh / Inspect",
+}
 
 # Fusion parameter units permitted in validated plans (empty string = unitless/default).
 ALLOWED_UNITS = frozenset(
@@ -84,6 +142,7 @@ FORBIDDEN_EXPRESSION_TOKENS = (
 # Required keys inside each step's "params" object, keyed by action name.
 REQUIRED_STEP_PARAMS: Dict[str, Tuple[str, ...]] = {
     "upsert_parameter": ("name", "expression", "comment"),
+    "create_component": ("name",),
     "create_offset_plane": ("name", "plane", "offset"),
     "create_plane_at_angle": ("name", "linear_entity", "angle"),
     "create_tangent_plane": ("name", "tangent_face", "angle", "reference_plane"),
@@ -96,8 +155,22 @@ REQUIRED_STEP_PARAMS: Dict[str, Tuple[str, ...]] = {
     "sketch_rectangle_centred": ("sketch", "width", "height"),
     "sketch_circle": ("sketch", "diameter"),
     "sketch_line_loop": ("sketch", "points"),
+    "sketch_slot": ("sketch", "length", "width"),
+    "sketch_polygon": ("sketch", "sides", "diameter"),
+    "sketch_arc": ("sketch", "start_x_mm", "start_y_mm", "sweep_angle"),
+    "sketch_text": ("sketch", "text"),
+    "project_geometry": ("sketch", "entity_tokens"),
     "add_distance_dimension": ("sketch", "expression"),
     "extrude_profile": ("sketch", "distance"),
+    "revolve_profile": ("sketch", "axis"),
+    "shell_body": ("thickness",),
+    "loft_profiles": ("sketches",),
+    "sweep_profile": ("profile_sketch", "path_sketch"),
+    "create_hole": ("diameter", "depth"),
+    "mirror_features": ("mirror_plane",),
+    "pattern_circular": ("axis", "quantity"),
+    "pattern_rectangular": ("direction_one", "quantity_one", "distance_one"),
+    "split_body": ("splitting_plane",),
     "fillet_edges": ("radius",),
     "chamfer_edges": ("distance",),
     "export_stl": ("output_path",),
@@ -235,17 +308,32 @@ def validate_step(step: Any, index: int, review_only: bool = False) -> Tuple[Opt
         if req_key not in params or val is None or is_blank_str:
             errors.append(f"Step #{index + 1} ('{action}') is missing required field '{req_key}'.")
 
-    # Validate expression fields inside step params so every dimension, offset, or angle is safe.
+    # Validate expression fields inside step params so every dimension, offset, angle, or count is safe.
     expr_fields = (
         "expression",
         "width",
         "height",
+        "length",
         "diameter",
         "distance",
+        "distance_one",
+        "distance_two",
         "radius",
+        "thickness",
+        "depth",
         "taper_angle",
         "offset",
         "angle",
+        "total_angle",
+        "sweep_angle",
+        "quantity",
+        "quantity_one",
+        "quantity_two",
+        "counterbore_diameter",
+        "counterbore_depth",
+        "countersink_diameter",
+        "countersink_angle",
+        "text_height",
     )
     for field in expr_fields:
         if field in params and params[field] not in (None, ""):
@@ -274,6 +362,11 @@ def validate_step(step: Any, index: int, review_only: bool = False) -> Tuple[Opt
                         f"Step #{index + 1} point #{pt_idx + 1} must be a 2-element numeric [x, y] coordinate."
                     )
 
+    if action == "loft_profiles":
+        sketches = params.get("sketches")
+        if not isinstance(sketches, list) or len(sketches) < 2:
+            errors.append(f"Step #{index + 1} ('loft_profiles') requires at least 2 sketch names.")
+
     if errors:
         return None, errors
 
@@ -282,6 +375,7 @@ def validate_step(step: Any, index: int, review_only: bool = False) -> Tuple[Opt
         "action": action,
         "label": label,
         "explanation": explanation,
+        "fusion_menu": FUSION_MENU_HINTS.get(action, ""),
         "params": params,
     }, []
 

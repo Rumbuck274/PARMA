@@ -56,6 +56,11 @@ from ..core.mesh_analyzer import (
 from ..core.notes import list_design_notes, save_design_note
 from ..core.plan_schema import PlanValidationError
 from ..core.preview import PreviewManager
+from ..core.printer_splitter import (
+    assess_model_for_printer_split,
+    build_split_to_printer_prompt,
+    list_printer_and_material_options,
+)
 from ..core.version import VERSION
 from ..providers.base import SYSTEM_PROMPT_TEMPLATE, discover_providers
 from ..updater.github_updater import GitHubUpdater
@@ -268,6 +273,7 @@ class ParmaPaletteController:
             "providers": providers_list,
             "provider_warnings": self._provider_warnings,
             "presets": presets,
+            "printer_options": list_printer_and_material_options(),
             "staged_plan": self.builder.active_plan,
             "selection": self._captured_selection,
         }
@@ -410,6 +416,15 @@ class ParmaPaletteController:
             self._captured_mesh_analysis = None
             return {"ok": True, "message": "Cleared attached mesh analysis from context."}
 
+        if action == "split_to_printer":
+            return self._handle_split_to_printer(payload)
+
+        if action == "dfm_review":
+            return self._handle_dfm_review(payload)
+
+        if action == "check_my_model":
+            return self._handle_check_my_model(payload)
+
         if action == "check_updates":
             force = bool(payload.get("force", False))
             self.bridge.run_in_background(
@@ -506,6 +521,89 @@ class ParmaPaletteController:
             "message": analysis["message"] + " Attached to next AI prompt.",
         }
 
+    def _handle_split_to_printer(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Assess the open model against the user's 3D printer & material and plan a sensible split."""
+        printer_id = str(payload.get("printer_id") or "bambu_x1c_p1s_a1")
+        material_id = str(payload.get("material_id") or "PLA")
+        custom_bed = payload.get("custom_bed_mm") if isinstance(payload.get("custom_bed_mm"), dict) else None
+        joinery_style = str(payload.get("joinery_style") or "auto")
+        label_faces = bool(payload.get("label_faces", True))
+        user_notes = str(payload.get("notes") or "")
+
+        assessment = assess_model_for_printer_split(
+            self._active_design(),
+            printer_id=printer_id,
+            material_id=material_id,
+            custom_bed_mm=custom_bed,
+            joinery_style=joinery_style,
+            label_faces=label_faces,
+            mesh_analysis=self._captured_mesh_analysis,
+        )
+        if not assessment.get("ok"):
+            return {"ok": False, "error": assessment.get("message", "Could not assess model for splitting.")}
+
+        prompt = build_split_to_printer_prompt(assessment, user_notes=user_notes)
+        turn_ack = self._start_ai_turn(
+            {
+                "prompt": prompt,
+                "provider_id": payload.get("provider_id"),
+                "review_only": bool(payload.get("review_only", False)),
+                "include_summary": True,
+                "attach_screenshot": False,
+                "extra_context": {"printer_split_assessment": assessment},
+            }
+        )
+        if not turn_ack.get("ok"):
+            return {"ok": False, "assessment": assessment, "error": turn_ack.get("error", "Failed to send split request.")}
+        return {
+            "ok": True,
+            "queued": True,
+            "assessment": assessment,
+            "message": assessment["message"] + " Planning feature-aligned splits, joinery, and mating labels...",
+        }
+
+    def _handle_dfm_review(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Run a one-click read-only DFM & 3D-printability audit of the active Fusion design."""
+        prompt = (
+            "Perform a practical Design for Manufacturing (DFM) and 3D-printability review of the active Fusion design.\n"
+            "Check and report concisely on:\n"
+            "1. Thin walls, stress concentrations, and missing fillets/chamfers.\n"
+            "2. FDM / Resin 3D-printing overhangs, bridging, bed orientation, and print clearances.\n"
+            "3. Metric fastener hole sizes (ISO 273) and parametric cleanliness (unlinked dimensions or timeline warnings).\n"
+            "Do NOT modify the model (set plan to null); give actionable engineering advice."
+        )
+        return self._start_ai_turn(
+            {
+                "prompt": prompt,
+                "provider_id": payload.get("provider_id"),
+                "review_only": True,
+                "include_summary": True,
+                "attach_screenshot": False,
+            }
+        )
+
+    def _handle_check_my_model(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Guided 'Build It Yourself' Mode: inspect what the user built manually and coach the next step."""
+        staged = self.builder.active_plan
+        step_idx = int(payload.get("completed_step_count", 0))
+        prompt = (
+            "GUIDED LEARNING CHECK: I am building this design myself in Fusion using your plan "
+            f"(currently around step {step_idx + 1}).\n"
+            "Please inspect the current live model_summary (parameters, timeline features, sketches, bodies, "
+            "and any feature warnings/errors), verify whether my manual steps match the plan cleanly, "
+            "and coach me on the exact next step to perform in Fusion's toolbar. Set plan to null."
+        )
+        return self._start_ai_turn(
+            {
+                "prompt": prompt,
+                "provider_id": payload.get("provider_id"),
+                "review_only": True,
+                "include_summary": True,
+                "attach_screenshot": False,
+                "extra_context": {"guided_target_plan": staged} if staged else None,
+            }
+        )
+
     def _start_ai_turn(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Collect optional CAD context on the main thread, then dispatch the HTTP call in a worker."""
         prompt = str(payload.get("prompt", "")).strip()
@@ -531,6 +629,8 @@ class ParmaPaletteController:
             context["model_summary"] = read_model_summary(self._active_design())
         if self._captured_mesh_analysis is not None:
             context["mesh_analysis"] = self._captured_mesh_analysis
+        if isinstance(payload.get("extra_context"), dict):
+            context.update(payload["extra_context"])
 
         image_path: Optional[str] = None
         if attach_screenshot:

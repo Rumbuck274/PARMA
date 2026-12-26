@@ -78,12 +78,16 @@ PARAMETRIC & CONSTRUCTION PLANE RULES:
 - When a mesh_analysis report is included in context, rebuild the mesh as a clean native parametric
   solid using the measured bounding box, dominant planar levels, and cylindrical holes/bosses.
 - Allowed actions ONLY:
-  upsert_parameter,
+  upsert_parameter, create_component,
   create_offset_plane, create_plane_at_angle, create_tangent_plane, create_midplane,
   create_plane_through_two_edges, create_plane_through_three_points,
   create_tangent_plane_at_point, create_plane_along_path,
   create_sketch, sketch_rectangle_centred, sketch_circle, sketch_line_loop,
-  add_distance_dimension, extrude_profile, fillet_edges, chamfer_edges,
+  sketch_slot, sketch_polygon, sketch_arc, sketch_text, project_geometry,
+  add_distance_dimension, extrude_profile, revolve_profile, shell_body,
+  loft_profiles, sweep_profile, create_hole,
+  mirror_features, pattern_circular, pattern_rectangular,
+  split_body, fillet_edges, chamfer_edges,
   export_stl, export_step, export_sketch_dxf,
   read_model_summary, check_interference, get_physical_properties, analyze_mesh_file.
 """

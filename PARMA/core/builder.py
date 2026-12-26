@@ -7,6 +7,7 @@ dimensions remain linked to named User Parameters, and native Undo/Redo works.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Dict, List, Optional
 
@@ -228,6 +229,7 @@ class ParametricBuilder:
         self._turn_prefix: str = "PARMA_01"
         self._sketches: Dict[str, Any] = {}
         self._planes: Dict[str, Any] = {}
+        self._components: Dict[str, Any] = {}
         self._last_feature: Any = None
         self._step_results: List[Dict[str, Any]] = []
 
@@ -435,6 +437,7 @@ class ParametricBuilder:
 
         dispatch = {
             "upsert_parameter": self._action_upsert_parameter,
+            "create_component": self._action_create_component,
             "create_offset_plane": self._action_create_offset_plane,
             "create_plane_at_angle": self._action_create_plane_at_angle,
             "create_tangent_plane": self._action_create_tangent_plane,
@@ -447,8 +450,22 @@ class ParametricBuilder:
             "sketch_rectangle_centred": self._action_sketch_rectangle_centred,
             "sketch_circle": self._action_sketch_circle,
             "sketch_line_loop": self._action_sketch_line_loop,
+            "sketch_slot": self._action_sketch_slot,
+            "sketch_polygon": self._action_sketch_polygon,
+            "sketch_arc": self._action_sketch_arc,
+            "sketch_text": self._action_sketch_text,
+            "project_geometry": self._action_project_geometry,
             "add_distance_dimension": self._action_add_distance_dimension,
             "extrude_profile": self._action_extrude_profile,
+            "revolve_profile": self._action_revolve_profile,
+            "shell_body": self._action_shell_body,
+            "loft_profiles": self._action_loft_profiles,
+            "sweep_profile": self._action_sweep_profile,
+            "create_hole": self._action_create_hole,
+            "mirror_features": self._action_mirror_features,
+            "pattern_circular": self._action_pattern_circular,
+            "pattern_rectangular": self._action_pattern_rectangular,
+            "split_body": self._action_split_body,
             "fillet_edges": self._action_fillet_edges,
             "chamfer_edges": self._action_chamfer_edges,
             "export_stl": self._action_export_stl,
@@ -1231,3 +1248,523 @@ class ParametricBuilder:
             str(params["file_path"]),
             source_unit=str(params.get("unit", "mm")),
         )
+
+    def _resolve_feature_operation(self, op_name: str) -> Any:
+        """Map string operation names ('new_body', 'join', 'cut', 'intersect') to Fusion FeatureOperations."""
+        ops = self._adsk.fusion.FeatureOperations
+        op_map = {
+            "new_body": ops.NewBodyFeatureOperation,
+            "join": ops.JoinFeatureOperation,
+            "cut": ops.CutFeatureOperation,
+            "intersect": ops.IntersectFeatureOperation,
+        }
+        return op_map.get(str(op_name or "new_body").lower(), ops.NewBodyFeatureOperation)
+
+    def _collect_target_entities(self, design: Any, params: Dict[str, Any]) -> Any:
+        """Collect target bodies/features from entity_tokens, or default to last_feature / root bodies."""
+        entities = self._adsk.core.ObjectCollection.create()
+        tokens = params.get("entity_tokens") or []
+        if tokens and hasattr(design, "findEntityByToken"):
+            for tok in tokens:
+                ent = self._resolve_entity_token(design, tok)
+                if ent is not None:
+                    entities.add(ent)
+        elif self._last_feature is not None:
+            if bool(params.get("as_bodies", False)) and hasattr(self._last_feature, "bodies"):
+                for idx in range(self._last_feature.bodies.count):
+                    entities.add(self._last_feature.bodies.item(idx))
+            else:
+                entities.add(self._last_feature)
+        else:
+            root = design.rootComponent
+            if hasattr(root, "bRepBodies"):
+                for idx in range(root.bRepBodies.count):
+                    entities.add(root.bRepBodies.item(idx))
+        return entities
+
+    def _action_create_component(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Create a named child component in the Browser for clean multi-part assemblies."""
+        root = design.rootComponent
+        transform = self._adsk.core.Matrix3D.create()
+        occ = root.occurrences.addNewComponent(transform)
+        comp = occ.component
+        raw_name = str(params.get("name", "Component"))
+        full_name = f"{self._turn_prefix}_{_clean_label(raw_name, 'Component')}"
+        comp.name = full_name
+        self._components[raw_name] = comp
+        self._components[full_name] = comp
+        return {
+            "ok": True,
+            "action": "create_component",
+            "name": full_name,
+            "message": f"Created sub-component '{full_name}' in Browser.",
+        }
+
+    def _action_sketch_slot(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Draw a centre-to-centre slot (two arcs + two lines) constrained to length and width."""
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        length_expr = str(params["length"])
+        width_expr = str(params["width"])
+        cx = float(params.get("centre_x_mm", 0.0)) / 10.0
+        cy = float(params.get("centre_y_mm", 0.0)) / 10.0
+
+        # Build a clean initial slot geometry (2 cm centre-to-centre, 0.5 cm radius) and
+        # link its length and width dimensions to the requested parametric expressions.
+        half_len = 1.0
+        radius = 0.5
+        arcs = sketch.sketchCurves.sketchArcs
+        lines = sketch.sketchCurves.sketchLines
+
+        left_arc = arcs.addByCenterStartSweep(
+            self._adsk.core.Point3D.create(cx - half_len, cy, 0.0),
+            self._adsk.core.Point3D.create(cx - half_len, cy + radius, 0.0),
+            math.pi,
+        )
+        right_arc = arcs.addByCenterStartSweep(
+            self._adsk.core.Point3D.create(cx + half_len, cy, 0.0),
+            self._adsk.core.Point3D.create(cx + half_len, cy - radius, 0.0),
+            math.pi,
+        )
+        top_line = lines.addByTwoPoints(left_arc.startSketchPoint, right_arc.endSketchPoint)
+        lines.addByTwoPoints(left_arc.endSketchPoint, right_arc.startSketchPoint)
+
+        orientations = self._adsk.fusion.DimensionOrientations
+        dim_l = sketch.sketchDimensions.addDistanceDimension(
+            top_line.startSketchPoint,
+            top_line.endSketchPoint,
+            orientations.HorizontalDimensionOrientation,
+            self._adsk.core.Point3D.create(cx, cy + radius + 1.0, 0.0),
+        )
+        dim_l.parameter.expression = length_expr
+
+        dim_w = sketch.sketchDimensions.addDistanceDimension(
+            left_arc.startSketchPoint,
+            left_arc.endSketchPoint,
+            orientations.VerticalDimensionOrientation,
+            self._adsk.core.Point3D.create(cx - half_len - 1.0, cy, 0.0),
+        )
+        dim_w.parameter.expression = width_expr
+
+        return {
+            "ok": True,
+            "action": "sketch_slot",
+            "sketch": sketch.name,
+            "length_expression": length_expr,
+            "width_expression": width_expr,
+            "message": f"Added slot to '{sketch.name}' constrained to {length_expr} x {width_expr}.",
+        }
+
+    def _action_sketch_polygon(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Draw a regular polygon (e.g. hex nut pocket) using chained SketchPoints."""
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        sides = max(3, min(64, int(params["sides"])))
+        diameter_expr = str(params["diameter"])
+        cx = float(params.get("centre_x_mm", 0.0)) / 10.0
+        cy = float(params.get("centre_y_mm", 0.0)) / 10.0
+        radius_cm = 1.0  # Initial 10 mm radius; constrained via circumscribed circle/dimension.
+
+        pts = [
+            self._adsk.core.Point3D.create(
+                cx + radius_cm * math.cos(2.0 * math.pi * i / sides),
+                cy + radius_cm * math.sin(2.0 * math.pi * i / sides),
+                0.0,
+            )
+            for i in range(sides)
+        ]
+        lines_api = sketch.sketchCurves.sketchLines
+        first_line = lines_api.addByTwoPoints(pts[0], pts[1])
+        prev_end = first_line.endSketchPoint
+        for pt in pts[2:]:
+            seg = lines_api.addByTwoPoints(prev_end, pt)
+            prev_end = seg.endSketchPoint
+        lines_api.addByTwoPoints(prev_end, first_line.startSketchPoint)
+
+        # Add a construction reference circle linked to diameter_expr so the polygon size is parametric.
+        ref_circle = sketch.sketchCurves.sketchCircles.addByCenterRadius(
+            self._adsk.core.Point3D.create(cx, cy, 0.0), radius_cm
+        )
+        if hasattr(ref_circle, "isConstruction"):
+            ref_circle.isConstruction = True
+        dim_d = sketch.sketchDimensions.addDiameterDimension(
+            ref_circle, self._adsk.core.Point3D.create(cx + 1.5, cy + 1.5, 0.0)
+        )
+        dim_d.parameter.expression = diameter_expr
+
+        return {
+            "ok": True,
+            "action": "sketch_polygon",
+            "sketch": sketch.name,
+            "sides": sides,
+            "diameter_expression": diameter_expr,
+            "message": f"Added {sides}-sided polygon to '{sketch.name}' sized to {diameter_expr}.",
+        }
+
+    def _action_sketch_arc(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Draw a centre-start-sweep arc in a sketch (coordinates in mm -> Fusion cm)."""
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        cx = float(params.get("centre_x_mm", 0.0)) / 10.0
+        cy = float(params.get("centre_y_mm", 0.0)) / 10.0
+        sx = float(params["start_x_mm"]) / 10.0
+        sy = float(params["start_y_mm"]) / 10.0
+        # Parse numeric degree value from sweep_angle (e.g. '90 deg' or 90) into radians.
+        raw_sweep = str(params["sweep_angle"]).strip()
+        match = re.search(r"-?\d+(?:\.\d+)?", raw_sweep)
+        sweep_deg = float(match.group(0)) if match else 90.0
+        sweep_rad = math.radians(sweep_deg)
+
+        sketch.sketchCurves.sketchArcs.addByCenterStartSweep(
+            self._adsk.core.Point3D.create(cx, cy, 0.0),
+            self._adsk.core.Point3D.create(sx, sy, 0.0),
+            sweep_rad,
+        )
+        return {
+            "ok": True,
+            "action": "sketch_arc",
+            "sketch": sketch.name,
+            "sweep_angle": raw_sweep,
+            "message": f"Added {sweep_deg} deg arc to '{sketch.name}'.",
+        }
+
+    def _action_sketch_text(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Add sketch text (e.g. mating labels 'A1', 'A2') ready for shallow cut/emboss extrusion."""
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        label_text = str(params["text"]).strip()
+        # Default 6 mm text height -> 0.6 cm in Fusion internal units.
+        raw_h = str(params.get("text_height", "6 mm"))
+        h_match = re.search(r"\d+(?:\.\d+)?", raw_h)
+        height_cm = max(0.15, (float(h_match.group(0)) if h_match else 6.0) / 10.0)
+        cx = float(params.get("centre_x_mm", 0.0)) / 10.0
+        cy = float(params.get("centre_y_mm", 0.0)) / 10.0
+
+        texts = sketch.sketchTexts
+        if hasattr(texts, "createInput2"):
+            text_input = texts.createInput2(label_text, height_cm)
+            if hasattr(text_input, "setAsMultiLine"):
+                h_align = getattr(getattr(self._adsk.core, "HorizontalAlignments", None), "CenterHorizontalAlignment", 1)
+                v_align = getattr(getattr(self._adsk.core, "VerticalAlignments", None), "MiddleVerticalAlignment", 1)
+                text_input.setAsMultiLine(
+                    self._adsk.core.Point3D.create(cx - 1.5, cy - 0.5, 0.0),
+                    self._adsk.core.Point3D.create(cx + 1.5, cy + 0.5, 0.0),
+                    h_align,
+                    v_align,
+                    0.0,
+                )
+        else:
+            text_input = texts.createInput(
+                label_text,
+                height_cm,
+                self._adsk.core.Point3D.create(cx, cy, 0.0),
+            )
+        texts.add(text_input)
+        return {
+            "ok": True,
+            "action": "sketch_text",
+            "sketch": sketch.name,
+            "text": label_text,
+            "message": f"Added sketch label '{label_text}' onto '{sketch.name}'.",
+        }
+
+    def _action_project_geometry(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Project existing model edges/faces onto a sketch to maintain parametric references."""
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        tokens = params.get("entity_tokens") or []
+        projected_count = 0
+        for tok in tokens:
+            ent = self._resolve_entity_token(design, tok)
+            if ent is not None:
+                sketch.project(ent)
+                projected_count += 1
+        if projected_count == 0:
+            return {
+                "ok": False,
+                "action": "project_geometry",
+                "message": "No valid entities were resolved from entity_tokens to project.",
+            }
+        return {
+            "ok": True,
+            "action": "project_geometry",
+            "sketch": sketch.name,
+            "projected_count": projected_count,
+            "message": f"Projected {projected_count} reference entity/entities onto '{sketch.name}'.",
+        }
+
+    def _action_revolve_profile(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Revolve a sketch profile around an axis by a parametric angle (default 360 deg)."""
+        root = design.rootComponent
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        profile_idx = int(params.get("profile_index", 0))
+        if profile_idx < 0 or profile_idx >= int(getattr(sketch.profiles, "count", 0)):
+            return {"ok": False, "action": "revolve_profile", "message": f"Profile index {profile_idx} not found on '{sketch.name}'."}
+
+        profile = sketch.profiles.item(profile_idx)
+        axis = self._resolve_linear_entity(design, params["axis"])
+        operation = self._resolve_feature_operation(str(params.get("operation", "new_body")))
+        angle_expr = str(params.get("angle", "360 deg"))
+
+        revolves = root.features.revolveFeatures
+        rev_input = revolves.createInput(profile, axis, operation)
+        rev_input.setAngleExtent(False, self._adsk.core.ValueInput.createByString(angle_expr))
+        rev = revolves.add(rev_input)
+        rev.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Revolve')), 'Revolve')}"
+
+        fusion_mod = self._adsk.fusion
+        if hasattr(fusion_mod, "AngleExtentDefinition"):
+            ext_def = fusion_mod.AngleExtentDefinition.cast(getattr(rev, "extentDefinition", None))
+            if ext_def is not None and getattr(ext_def, "angle", None) is not None:
+                ext_def.angle.expression = angle_expr
+
+        self._last_feature = rev
+        health = inspect_feature_health(rev, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "revolve_profile",
+            "name": rev.name,
+            "angle_expression": angle_expr,
+            "health": health,
+            "message": f"Created revolve '{rev.name}' ({angle_expr}).",
+        }
+
+    def _action_shell_body(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Hollow out a solid body to a parametric wall thickness via ShellFeature."""
+        root = design.rootComponent
+        entities = self._collect_target_entities(design, {**params, "as_bodies": True})
+        if getattr(entities, "count", 0) == 0:
+            return {"ok": False, "action": "shell_body", "message": "No solid body or open faces found to shell."}
+
+        thickness_expr = str(params["thickness"])
+        direction = str(params.get("direction", "inside")).lower()
+        shells = root.features.shellFeatures
+        shell_input = shells.createInput(entities, bool(params.get("tangent_chain", True)))
+        val = self._adsk.core.ValueInput.createByString(thickness_expr)
+        if direction == "outside":
+            shell_input.outsideThickness = val
+        else:
+            shell_input.insideThickness = val
+
+        shell = shells.add(shell_input)
+        shell.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Shell')), 'Shell')}"
+        self._last_feature = shell
+        health = inspect_feature_health(shell, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "shell_body",
+            "name": shell.name,
+            "thickness_expression": thickness_expr,
+            "health": health,
+            "message": f"Created shell '{shell.name}' with {direction} wall thickness {thickness_expr}.",
+        }
+
+    def _action_loft_profiles(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Loft smoothly across two or more ordered sketch profiles (e.g. on Offset Planes)."""
+        root = design.rootComponent
+        sketch_names = params.get("sketches") or []
+        operation = self._resolve_feature_operation(str(params.get("operation", "new_body")))
+        lofts = root.features.loftFeatures
+        loft_input = lofts.createInput(operation)
+        loft_input.isSolid = bool(params.get("is_solid", True))
+
+        for name in sketch_names:
+            sk = self._resolve_sketch(design, str(name))
+            if getattr(sk.profiles, "count", 0) == 0:
+                return {"ok": False, "action": "loft_profiles", "message": f"Sketch '{sk.name}' has no closed profile to loft."}
+            loft_input.loftSections.add(sk.profiles.item(0))
+
+        loft = lofts.add(loft_input)
+        loft.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Loft')), 'Loft')}"
+        self._last_feature = loft
+        health = inspect_feature_health(loft, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "loft_profiles",
+            "name": loft.name,
+            "health": health,
+            "message": f"Created loft '{loft.name}' across {len(sketch_names)} sketch profiles.",
+        }
+
+    def _action_sweep_profile(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Sweep a closed sketch profile along a guide path sketch curve."""
+        root = design.rootComponent
+        prof_sketch = self._resolve_sketch(design, str(params["profile_sketch"]))
+        path_sketch = self._resolve_sketch(design, str(params["path_sketch"]))
+        if getattr(prof_sketch.profiles, "count", 0) == 0:
+            return {"ok": False, "action": "sweep_profile", "message": f"Profile sketch '{prof_sketch.name}' has no closed profile."}
+
+        curves = self._adsk.core.ObjectCollection.create()
+        if hasattr(path_sketch, "sketchCurves"):
+            for idx in range(getattr(path_sketch.sketchCurves, "count", 0)):
+                curves.add(path_sketch.sketchCurves.item(idx))
+        if getattr(curves, "count", 0) == 0:
+            return {"ok": False, "action": "sweep_profile", "message": f"Path sketch '{path_sketch.name}' contains no guide curves."}
+
+        path = root.features.createPath(curves)
+        operation = self._resolve_feature_operation(str(params.get("operation", "new_body")))
+        sweeps = root.features.sweepFeatures
+        sweep_input = sweeps.createInput(prof_sketch.profiles.item(0), path, operation)
+        sweep = sweeps.add(sweep_input)
+        sweep.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Sweep')), 'Sweep')}"
+        self._last_feature = sweep
+        health = inspect_feature_health(sweep, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "sweep_profile",
+            "name": sweep.name,
+            "health": health,
+            "message": f"Created sweep '{sweep.name}' along '{path_sketch.name}'.",
+        }
+
+    def _action_create_hole(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Create a native parametric Fusion Hole (simple, counterbore, or countersink)."""
+        root = design.rootComponent
+        hole_type = str(params.get("hole_type", "simple")).lower()
+        diam_expr = str(params["diameter"])
+        depth_expr = str(params["depth"])
+        diam_val = self._adsk.core.ValueInput.createByString(diam_expr)
+        depth_val = self._adsk.core.ValueInput.createByString(depth_expr)
+
+        holes = root.features.holeFeatures
+        if hole_type == "counterbore":
+            cb_d = self._adsk.core.ValueInput.createByString(str(params.get("counterbore_diameter", diam_expr)))
+            cb_depth = self._adsk.core.ValueInput.createByString(str(params.get("counterbore_depth", "3 mm")))
+            hole_input = holes.createCounterboreInput(diam_val, cb_d, cb_depth)
+        elif hole_type == "countersink":
+            cs_d = self._adsk.core.ValueInput.createByString(str(params.get("countersink_diameter", diam_expr)))
+            cs_ang = self._adsk.core.ValueInput.createByString(str(params.get("countersink_angle", "90 deg")))
+            hole_input = holes.createCountersinkInput(diam_val, cs_d, cs_ang)
+        else:
+            hole_input = holes.createSimpleInput(diam_val)
+
+        plane_or_face = (
+            self._resolve_entity_token(design, params.get("face_token"))
+            or self._resolve_plane(design, params.get("plane", "XY"), default_xy=True)
+        )
+        cx = float(params.get("centre_x_mm", 0.0)) / 10.0
+        cy = float(params.get("centre_y_mm", 0.0)) / 10.0
+        cz = float(params.get("centre_z_mm", 0.0)) / 10.0
+        hole_input.setPositionByPoint(plane_or_face, self._adsk.core.Point3D.create(cx, cy, cz))
+        hole_input.setDistanceExtent(depth_val)
+
+        hole = holes.add(hole_input)
+        hole.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Hole')), 'Hole')}"
+        self._last_feature = hole
+        health = inspect_feature_health(hole, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "create_hole",
+            "name": hole.name,
+            "diameter_expression": diam_expr,
+            "depth_expression": depth_expr,
+            "health": health,
+            "message": f"Created {hole_type} hole '{hole.name}' ({diam_expr} x {depth_expr}).",
+        }
+
+    def _action_mirror_features(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Mirror features or solid bodies symmetrically across a construction plane or Midplane."""
+        root = design.rootComponent
+        entities = self._collect_target_entities(design, params)
+        if getattr(entities, "count", 0) == 0:
+            return {"ok": False, "action": "mirror_features", "message": "No features or bodies found to mirror."}
+
+        mirror_plane = self._resolve_plane(design, params["mirror_plane"])
+        mirrors = root.features.mirrorFeatures
+        mirror_input = mirrors.createInput(entities, mirror_plane)
+        mirror = mirrors.add(mirror_input)
+        mirror.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Mirror')), 'Mirror')}"
+        self._last_feature = mirror
+        health = inspect_feature_health(mirror, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "mirror_features",
+            "name": mirror.name,
+            "health": health,
+            "message": f"Created mirror feature '{mirror.name}'.",
+        }
+
+    def _action_pattern_circular(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Create a parametric circular pattern (e.g. bolt circle or radial vents) around an axis."""
+        root = design.rootComponent
+        entities = self._collect_target_entities(design, params)
+        if getattr(entities, "count", 0) == 0:
+            return {"ok": False, "action": "pattern_circular", "message": "No features or bodies found for circular pattern."}
+
+        axis = self._resolve_linear_entity(design, params["axis"])
+        qty_expr = str(params["quantity"])
+        angle_expr = str(params.get("total_angle", "360 deg"))
+
+        patterns = root.features.circularPatternFeatures
+        pat_input = patterns.createInput(entities, axis)
+        pat_input.quantity = self._adsk.core.ValueInput.createByString(qty_expr)
+        pat_input.totalAngle = self._adsk.core.ValueInput.createByString(angle_expr)
+        pat_input.isSymmetric = bool(params.get("symmetric", False))
+
+        pattern = patterns.add(pat_input)
+        pattern.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Circular_Pattern')), 'Circular_Pattern')}"
+        self._last_feature = pattern
+        health = inspect_feature_health(pattern, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "pattern_circular",
+            "name": pattern.name,
+            "quantity": qty_expr,
+            "health": health,
+            "message": f"Created circular pattern '{pattern.name}' ({qty_expr} instances across {angle_expr}).",
+        }
+
+    def _action_pattern_rectangular(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Create a 1D or 2D parametric rectangular pattern along axes or edges."""
+        root = design.rootComponent
+        entities = self._collect_target_entities(design, params)
+        if getattr(entities, "count", 0) == 0:
+            return {"ok": False, "action": "pattern_rectangular", "message": "No features or bodies found for rectangular pattern."}
+
+        dir1 = self._resolve_linear_entity(design, params["direction_one"])
+        qty1 = self._adsk.core.ValueInput.createByString(str(params["quantity_one"]))
+        dist1 = self._adsk.core.ValueInput.createByString(str(params["distance_one"]))
+        dist_type = getattr(
+            getattr(self._adsk.fusion, "PatternDistanceType", None),
+            "SpacingPatternDistanceType",
+            1,
+        )
+
+        patterns = root.features.rectangularPatternFeatures
+        pat_input = patterns.createInput(entities, dir1, qty1, dist1, dist_type)
+        if params.get("direction_two") and params.get("quantity_two") and params.get("distance_two"):
+            pat_input.setDirectionTwo(
+                self._resolve_linear_entity(design, params["direction_two"]),
+                self._adsk.core.ValueInput.createByString(str(params["quantity_two"])),
+                self._adsk.core.ValueInput.createByString(str(params["distance_two"])),
+            )
+
+        pattern = patterns.add(pat_input)
+        pattern.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Rect_Pattern')), 'Rect_Pattern')}"
+        self._last_feature = pattern
+        health = inspect_feature_health(pattern, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "pattern_rectangular",
+            "name": pattern.name,
+            "health": health,
+            "message": f"Created rectangular pattern '{pattern.name}'.",
+        }
+
+    def _action_split_body(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Split solid bodies along a sensible construction plane (used by Split to Printer)."""
+        root = design.rootComponent
+        bodies = self._collect_target_entities(design, {**params, "as_bodies": True})
+        if getattr(bodies, "count", 0) == 0:
+            return {"ok": False, "action": "split_body", "message": "No solid bodies were found to split."}
+
+        splitting_tool = self._resolve_plane(design, params["splitting_plane"])
+        splits = root.features.splitBodyFeatures
+        split_input = splits.createInput(bodies, splitting_tool, bool(params.get("extend_tool", True)))
+        split_feat = splits.add(split_input)
+        split_feat.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Split_Body')), 'Split_Body')}"
+        self._last_feature = split_feat
+        health = inspect_feature_health(split_feat, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "split_body",
+            "name": split_feat.name,
+            "health": health,
+            "message": f"Split body cleanly using '{params['splitting_plane']}' ({split_feat.name}).",
+        }
+
