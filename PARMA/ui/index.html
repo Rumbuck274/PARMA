@@ -412,6 +412,7 @@
       <button type="button" id="interferenceBtn">Check Interference</button>
       <button type="button" id="massVolBtn">Mass &amp; Volume</button>
       <button type="button" id="noteBtn">Save Design Note</button>
+      <button type="button" id="meshToSolidBtn" title="Analyse an external .stl/.obj mesh or Fusion MeshBody and rebuild it as a parametric solid">Mesh to Solid</button>
       <button type="button" id="exportStlBtn">Export STL</button>
       <button type="button" id="exportStepBtn">Export STEP</button>
       <button type="button" id="exportDxfBtn">Export DXF</button>
@@ -532,6 +533,43 @@
     </form>
   </dialog>
 
+  <!-- Mesh-to-Solid Reverse-Engineering Modal Dialog -->
+  <dialog id="meshDialog" closedby="any" aria-labelledby="meshTitle">
+    <h1 id="meshTitle">Mesh to Solid (Analyse &amp; Rebuild)</h1>
+    <p class="hint">
+      Export a mesh outside Fusion as <code>.stl</code> or <code>.obj</code> (or use an imported MeshBody in Fusion).
+      PARMA extracts its exact metric dimensions, planar levels, and cylindrical holes/bosses so the AI can rebuild it step-by-step into a native parametric solid.
+    </p>
+    <form id="meshForm" method="dialog">
+      <div class="field">
+        <label for="meshFilePathInput">External Mesh File (.stl or .obj)</label>
+        <div style="display:flex; gap:6px;">
+          <input id="meshFilePathInput" type="text" style="flex:1;" placeholder="/path/to/part.stl or C:\parts\bracket.obj" autofocus />
+          <button type="button" id="browseMeshBtn">Browse...</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="meshUnitSelect">Mesh File Units (STL files do not store units)</label>
+        <select id="meshUnitSelect">
+          <option value="mm" selected>Millimetres (mm)</option>
+          <option value="cm">Centimetres (cm)</option>
+          <option value="in">Inches (in)</option>
+          <option value="m">Metres (m)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="meshNotesInput">Rebuild Instructions (optional)</label>
+        <textarea id="meshNotesInput" rows="3" placeholder="e.g. Clean up mounting holes to ISO M5 clearance (5.5 mm) and add 2 mm corner fillets."></textarea>
+      </div>
+      <div class="dialog-actions" style="flex-wrap:wrap;">
+        <button type="submit" value="cancel">Cancel</button>
+        <button type="button" id="analyzeActiveMeshBtn" title="Analyse the first MeshBody already in the open Fusion design">Use Active Fusion Mesh</button>
+        <button type="button" id="analyzeMeshOnlyBtn">Analyse Only</button>
+        <button type="button" id="rebuildMeshBtn" class="primary">Analyse &amp; Rebuild as Solid</button>
+      </div>
+    </form>
+  </dialog>
+
   <script>
     (function () {
       "use strict";
@@ -571,6 +609,10 @@
         noteDialog: document.getElementById("noteDialog"),
         noteNameInput: document.getElementById("noteNameInput"),
         noteTextInput: document.getElementById("noteTextInput"),
+        meshDialog: document.getElementById("meshDialog"),
+        meshFilePathInput: document.getElementById("meshFilePathInput"),
+        meshUnitSelect: document.getElementById("meshUnitSelect"),
+        meshNotesInput: document.getElementById("meshNotesInput"),
       };
 
       // Light-dismiss fallback for Fusion's embedded Qt WebEngine if it lacks native
@@ -849,7 +891,15 @@
 
         const stepNodes = (plan.steps || []).map((step, idx) => {
           const li = document.createElement("li");
-          li.textContent = step.label + " (" + step.action + ")";
+          const titleDiv = document.createElement("div");
+          titleDiv.textContent = step.label + " (" + step.action + ")";
+          li.appendChild(titleDiv);
+          if (step.explanation) {
+            const expDiv = document.createElement("div");
+            expDiv.className = "step-explanation";
+            expDiv.textContent = step.explanation;
+            li.appendChild(expDiv);
+          }
           if (idx < state.completedStepCount) {
             li.classList.add("done");
           }
@@ -1128,6 +1178,56 @@
             addMessage("error", res.error || "Failed to save design note.");
           }
         });
+      });
+
+      // Mesh-to-Solid reverse-engineering dialog handlers.
+      function runMeshAnalysis(source, sendToAi) {
+        const payload = {
+          source: source,
+          file_path: el.meshFilePathInput.value.trim(),
+          unit: el.meshUnitSelect.value || "mm",
+          notes: el.meshNotesInput.value.trim(),
+          send_to_ai: sendToAi,
+          provider_id: el.providerSelect.value,
+          review_only: el.reviewOnlyToggle.checked,
+          include_summary: el.includeSummaryToggle.checked,
+        };
+        if (sendToAi) el.sendBtn.disabled = true;
+        sendToFusion("analyze_mesh", payload).then((res) => {
+          if (res.ok) {
+            addMessage("system", res.message || "Mesh analysed.");
+            el.meshDialog.close();
+          } else {
+            if (sendToAi) el.sendBtn.disabled = false;
+            addMessage("error", res.error || "Could not analyse mesh.");
+          }
+        });
+      }
+
+      document.getElementById("meshToSolidBtn").addEventListener("click", () => {
+        el.meshDialog.showModal();
+      });
+
+      document.getElementById("browseMeshBtn").addEventListener("click", () => {
+        sendToFusion("browse_mesh_file", {}).then((res) => {
+          if (res.ok && res.file_path) {
+            el.meshFilePathInput.value = res.file_path;
+          } else if (res.error) {
+            addMessage("warning", res.error);
+          }
+        });
+      });
+
+      document.getElementById("analyzeActiveMeshBtn").addEventListener("click", () => {
+        runMeshAnalysis("active_mesh_body", true);
+      });
+
+      document.getElementById("analyzeMeshOnlyBtn").addEventListener("click", () => {
+        runMeshAnalysis("file", false);
+      });
+
+      document.getElementById("rebuildMeshBtn").addEventListener("click", () => {
+        runMeshAnalysis("file", true);
       });
 
       document.getElementById("exportStlBtn").addEventListener("click", () => {

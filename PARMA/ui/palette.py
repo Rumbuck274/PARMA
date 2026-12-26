@@ -48,6 +48,11 @@ from ..core.exporter import (
     export_stl,
     generate_standalone_script,
 )
+from ..core.mesh_analyzer import (
+    analyze_fusion_mesh_body,
+    analyze_mesh_file,
+    build_mesh_rebuild_prompt,
+)
 from ..core.notes import list_design_notes, save_design_note
 from ..core.plan_schema import PlanValidationError
 from ..core.preview import PreviewManager
@@ -85,6 +90,7 @@ class ParmaPaletteController:
         self._provider_warnings: List[str] = []
         self._messages: List[Dict[str, str]] = []
         self._captured_selection: List[Dict[str, Any]] = []
+        self._captured_mesh_analysis: Optional[Dict[str, Any]] = None
         self._last_approved_plan: Optional[Dict[str, Any]] = None
         self._pending_update: Optional[Dict[str, Any]] = None
 
@@ -394,6 +400,16 @@ class ParmaPaletteController:
             out_dir = Path(payload.get("output_dir") or (Path.home() / "PARMA_Scripts"))
             return generate_standalone_script(plan, out_dir, payload.get("script_name"))
 
+        if action == "browse_mesh_file":
+            return self._browse_mesh_file()
+
+        if action == "analyze_mesh":
+            return self._handle_analyze_mesh(payload)
+
+        if action == "clear_mesh":
+            self._captured_mesh_analysis = None
+            return {"ok": True, "message": "Cleared attached mesh analysis from context."}
+
         if action == "check_updates":
             force = bool(payload.get("force", False))
             self.bridge.run_in_background(
@@ -423,6 +439,73 @@ class ParmaPaletteController:
 
         return {"ok": False, "error": f"Unknown palette action: '{action}'."}
 
+    def _browse_mesh_file(self) -> Dict[str, Any]:
+        """Open Fusion's native OS file picker for external .stl / .obj mesh files."""
+        if self.ui is None or not hasattr(self.ui, "createFileDialog"):
+            return {"ok": False, "error": "Fusion file dialog is unavailable; paste the .stl or .obj file path manually."}
+        dlg = self.ui.createFileDialog()
+        dlg.isMultiSelectEnabled = False
+        dlg.title = "Select External Mesh File (.stl or .obj) for Mesh-to-Solid Rebuild"
+        dlg.filter = "Mesh Files (*.stl;*.obj);;STL Files (*.stl);;OBJ Files (*.obj);;All Files (*.*)"
+        dialog_result = dlg.showOpen()
+        ok_enum = getattr(getattr(adsk, "core", None), "DialogResults", None)
+        is_ok = (dialog_result == ok_enum.DialogOK) if ok_enum is not None else bool(dialog_result == 0)
+        if not is_ok or not getattr(dlg, "filename", ""):
+            return {"ok": False, "cancelled": True, "message": "File selection cancelled."}
+        return {"ok": True, "file_path": str(dlg.filename)}
+
+    def _handle_analyze_mesh(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Analyse an external .stl/.obj file or active Fusion MeshBody and optionally send to AI."""
+        source = str(payload.get("source", "file")).lower()
+        if source == "active_mesh_body":
+            design = self._active_design()
+            root = getattr(design, "rootComponent", None) if design is not None else None
+            meshes = getattr(root, "meshBodies", None) if root is not None else None
+            if meshes is None or getattr(meshes, "count", 0) == 0:
+                return {"ok": False, "error": "No MeshBody was found in the active Fusion design."}
+            analysis = analyze_fusion_mesh_body(meshes.item(0))
+        else:
+            file_path = str(payload.get("file_path", "")).strip()
+            unit = str(payload.get("unit", "mm")).strip()
+            analysis = analyze_mesh_file(file_path, source_unit=unit)
+
+        if not analysis.get("ok"):
+            return {"ok": False, "error": analysis.get("message", "Could not analyse mesh.")}
+
+        self._captured_mesh_analysis = analysis
+        send_to_ai = bool(payload.get("send_to_ai", False))
+        if send_to_ai:
+            user_notes = str(payload.get("notes", ""))
+            rebuild_prompt = build_mesh_rebuild_prompt(analysis, user_notes=user_notes)
+            turn_ack = self._start_ai_turn(
+                {
+                    "prompt": rebuild_prompt,
+                    "provider_id": payload.get("provider_id"),
+                    "review_only": bool(payload.get("review_only", False)),
+                    "include_summary": bool(payload.get("include_summary", False)),
+                    "attach_screenshot": False,
+                }
+            )
+            if not turn_ack.get("ok"):
+                return {
+                    "ok": False,
+                    "analysis": analysis,
+                    "error": turn_ack.get("error", "Mesh analysed, but sending to AI failed."),
+                }
+            return {
+                "ok": True,
+                "queued": True,
+                "analysis": analysis,
+                "message": analysis["message"] + " Sent to AI for parametric solid rebuild.",
+            }
+
+        return {
+            "ok": True,
+            "queued": False,
+            "analysis": analysis,
+            "message": analysis["message"] + " Attached to next AI prompt.",
+        }
+
     def _start_ai_turn(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Collect optional CAD context on the main thread, then dispatch the HTTP call in a worker."""
         prompt = str(payload.get("prompt", "")).strip()
@@ -446,6 +529,8 @@ class ParmaPaletteController:
         }
         if include_summary:
             context["model_summary"] = read_model_summary(self._active_design())
+        if self._captured_mesh_analysis is not None:
+            context["mesh_analysis"] = self._captured_mesh_analysis
 
         image_path: Optional[str] = None
         if attach_screenshot:

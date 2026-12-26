@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - unit tests run outside Fusion
 
 from .context_reader import check_interference, get_physical_properties, read_model_summary
 from .exporter import export_sketch_dxf, export_step, export_stl
+from .mesh_analyzer import analyze_mesh_file
 from .plan_schema import plan_has_mutations, validate_plan
 
 
@@ -226,6 +227,7 @@ class ParametricBuilder:
         self._turn_start_marker: Optional[int] = None
         self._turn_prefix: str = "PARMA_01"
         self._sketches: Dict[str, Any] = {}
+        self._planes: Dict[str, Any] = {}
         self._last_feature: Any = None
         self._step_results: List[Dict[str, Any]] = []
 
@@ -433,6 +435,14 @@ class ParametricBuilder:
 
         dispatch = {
             "upsert_parameter": self._action_upsert_parameter,
+            "create_offset_plane": self._action_create_offset_plane,
+            "create_plane_at_angle": self._action_create_plane_at_angle,
+            "create_tangent_plane": self._action_create_tangent_plane,
+            "create_midplane": self._action_create_midplane,
+            "create_plane_through_two_edges": self._action_create_plane_through_two_edges,
+            "create_plane_through_three_points": self._action_create_plane_through_three_points,
+            "create_tangent_plane_at_point": self._action_create_tangent_plane_at_point,
+            "create_plane_along_path": self._action_create_plane_along_path,
             "create_sketch": self._action_create_sketch,
             "sketch_rectangle_centred": self._action_sketch_rectangle_centred,
             "sketch_circle": self._action_sketch_circle,
@@ -447,6 +457,7 @@ class ParametricBuilder:
             "read_model_summary": self._action_read_model_summary,
             "check_interference": self._action_check_interference,
             "get_physical_properties": self._action_get_physical_properties,
+            "analyze_mesh_file": self._action_analyze_mesh_file,
         }
         handler = dispatch.get(action)
         if handler is None:
@@ -513,31 +524,355 @@ class ParametricBuilder:
                 pass
         raise ValueError(f"Sketch '{sketch_ref}' could not be found.")
 
+    def _resolve_entity_token(self, design: Any, token: Any) -> Any:
+        """Resolve a Fusion entityToken into its live B-Rep face, edge, curve, or vertex."""
+        if not token or not hasattr(design, "findEntityByToken"):
+            return None
+        try:
+            found = design.findEntityByToken(str(token))
+            if found:
+                return found[0]
+        except Exception:
+            return None
+        return None
+
+    def _resolve_plane(self, design: Any, spec: Any, default_xy: bool = False) -> Any:
+        """Resolve XY/XZ/YZ, a named construction plane from this or earlier turns, or an entityToken."""
+        root = design.rootComponent
+        ref = str(spec or "").strip()
+        if ref:
+            # 1. Check construction planes created earlier in this session.
+            if ref in self._planes:
+                return self._planes[ref]
+            prefixed = f"{self._turn_prefix}_{_clean_label(ref, 'Plane')}"
+            if prefixed in self._planes:
+                return self._planes[prefixed]
+
+            # 2. Check Fusion's three standard origin construction planes.
+            upper = ref.upper()
+            if upper == "XY":
+                return root.xYConstructionPlane
+            if upper == "XZ":
+                return root.xZConstructionPlane
+            if upper == "YZ":
+                return root.yZConstructionPlane
+
+            # 3. Check existing construction planes on the root component by name.
+            cplanes = getattr(root, "constructionPlanes", None)
+            if cplanes is not None and hasattr(cplanes, "itemByName"):
+                found = cplanes.itemByName(ref) or cplanes.itemByName(prefixed)
+                if found is not None:
+                    return found
+
+            # 4. Finally resolve as a Fusion entityToken (e.g. a selected planar B-Rep face).
+            by_tok = self._resolve_entity_token(design, ref)
+            if by_tok is not None:
+                return by_tok
+
+        if default_xy:
+            return root.xYConstructionPlane
+        raise ValueError(f"Planar face or construction plane '{spec}' could not be resolved.")
+
+    def _resolve_linear_entity(self, design: Any, spec: Any) -> Any:
+        """Resolve X/Y/Z origin axes, a named construction axis, or a straight edge/line entityToken."""
+        root = design.rootComponent
+        ref = str(spec or "").strip()
+        upper = ref.upper()
+        if upper in ("X", "X_AXIS"):
+            return root.xConstructionAxis
+        if upper in ("Y", "Y_AXIS"):
+            return root.yConstructionAxis
+        if upper in ("Z", "Z_AXIS"):
+            return root.zConstructionAxis
+
+        axes = getattr(root, "constructionAxes", None)
+        if axes is not None and hasattr(axes, "itemByName"):
+            found = axes.itemByName(ref)
+            if found is not None:
+                return found
+
+        by_tok = self._resolve_entity_token(design, ref)
+        if by_tok is not None:
+            return by_tok
+        raise ValueError(f"Linear edge or axis '{spec}' could not be resolved.")
+
+    def _resolve_point_entity(self, design: Any, spec: Any) -> Any:
+        """Resolve ORIGIN, an [x_mm, y_mm, z_mm] coordinate (creating a ConstructionPoint), or an entityToken."""
+        root = design.rootComponent
+        # Allow [x_mm, y_mm, z_mm] numeric triples by creating a real parametric ConstructionPoint.
+        if isinstance(spec, (list, tuple)) and len(spec) == 3:
+            pt3d = self._adsk.core.Point3D.create(
+                float(spec[0]) / 10.0,
+                float(spec[1]) / 10.0,
+                float(spec[2]) / 10.0,
+            )
+            cpoints = getattr(root, "constructionPoints", None)
+            if cpoints is not None and hasattr(cpoints, "createInput"):
+                pt_input = cpoints.createInput()
+                pt_input.setByPoint(pt3d)
+                return cpoints.add(pt_input)
+            return pt3d
+
+        ref = str(spec or "").strip()
+        if ref.upper() == "ORIGIN":
+            return root.originConstructionPoint
+
+        cpoints = getattr(root, "constructionPoints", None)
+        if cpoints is not None and hasattr(cpoints, "itemByName"):
+            found = cpoints.itemByName(ref)
+            if found is not None:
+                return found
+
+        by_tok = self._resolve_entity_token(design, ref)
+        if by_tok is not None:
+            return by_tok
+        raise ValueError(f"Point or vertex '{spec}' could not be resolved.")
+
+    def _register_plane(self, plane: Any, raw_name: str, fallback: str = "Plane") -> str:
+        """Rename a newly created ConstructionPlane and index it for later sketches/planes."""
+        full_name = f"{self._turn_prefix}_{_clean_label(raw_name, fallback)}"
+        plane.name = full_name
+        self._planes[raw_name] = plane
+        self._planes[full_name] = plane
+        return full_name
+
+    def _action_create_offset_plane(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Offset Plane: parallel to an existing plane or planar face at a parametric distance."""
+        root = design.rootComponent
+        base_plane = (
+            self._resolve_entity_token(design, params.get("entity_token"))
+            or self._resolve_plane(design, params.get("plane", "XY"), default_xy=True)
+        )
+        offset_expr = str(params["offset"])
+        cplanes = root.constructionPlanes
+        plane_input = cplanes.createInput()
+        plane_input.setByOffset(base_plane, self._adsk.core.ValueInput.createByString(offset_expr))
+        plane = cplanes.add(plane_input)
+        full_name = self._register_plane(plane, str(params.get("name", "Offset_Plane")), "Offset_Plane")
+
+        # Keep the live User Parameter link on the offset plane definition.
+        fusion_mod = self._adsk.fusion
+        if hasattr(fusion_mod, "OffsetConstructionPlaneDefinition"):
+            defn = fusion_mod.OffsetConstructionPlaneDefinition.cast(getattr(plane, "definition", None))
+            if defn is not None and getattr(defn, "offset", None) is not None:
+                defn.offset.expression = offset_expr
+
+        health = inspect_feature_health(plane, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "create_offset_plane",
+            "name": full_name,
+            "offset_expression": offset_expr,
+            "health": health,
+            "message": f"Created Offset Plane '{full_name}' at offset {offset_expr}.",
+        }
+
+    def _action_create_plane_at_angle(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Plane at Angle: rotated around an axis or straight edge by a parametric angle."""
+        root = design.rootComponent
+        linear = self._resolve_linear_entity(design, params["linear_entity"])
+        ref_plane = self._resolve_plane(design, params.get("reference_plane", "XY"), default_xy=True)
+        angle_expr = str(params["angle"])
+
+        cplanes = root.constructionPlanes
+        plane_input = cplanes.createInput()
+        plane_input.setByAngle(linear, self._adsk.core.ValueInput.createByString(angle_expr), ref_plane)
+        plane = cplanes.add(plane_input)
+        full_name = self._register_plane(plane, str(params.get("name", "Angle_Plane")), "Angle_Plane")
+
+        fusion_mod = self._adsk.fusion
+        if hasattr(fusion_mod, "AngleConstructionPlaneDefinition"):
+            defn = fusion_mod.AngleConstructionPlaneDefinition.cast(getattr(plane, "definition", None))
+            if defn is not None and getattr(defn, "angle", None) is not None:
+                defn.angle.expression = angle_expr
+
+        health = inspect_feature_health(plane, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "create_plane_at_angle",
+            "name": full_name,
+            "angle_expression": angle_expr,
+            "health": health,
+            "message": f"Created Plane at Angle '{full_name}' rotated by {angle_expr}.",
+        }
+
+    def _action_create_tangent_plane(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Tangent Plane: tangent to a cylindrical/curved face at a parametric angle to a reference plane."""
+        root = design.rootComponent
+        face = self._resolve_entity_token(design, params["tangent_face"])
+        if face is None:
+            return {
+                "ok": False,
+                "action": "create_tangent_plane",
+                "message": "Could not resolve 'tangent_face'. Select a cylindrical/curved face and send selection first.",
+            }
+        ref_plane = self._resolve_plane(design, params.get("reference_plane", "XY"), default_xy=True)
+        angle_expr = str(params["angle"])
+
+        cplanes = root.constructionPlanes
+        plane_input = cplanes.createInput()
+        plane_input.setByTangent(face, self._adsk.core.ValueInput.createByString(angle_expr), ref_plane)
+        plane = cplanes.add(plane_input)
+        full_name = self._register_plane(plane, str(params.get("name", "Tangent_Plane")), "Tangent_Plane")
+
+        fusion_mod = self._adsk.fusion
+        if hasattr(fusion_mod, "TangentConstructionPlaneDefinition"):
+            defn = fusion_mod.TangentConstructionPlaneDefinition.cast(getattr(plane, "definition", None))
+            if defn is not None and getattr(defn, "angle", None) is not None:
+                defn.angle.expression = angle_expr
+
+        health = inspect_feature_health(plane, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "create_tangent_plane",
+            "name": full_name,
+            "angle_expression": angle_expr,
+            "health": health,
+            "message": f"Created Tangent Plane '{full_name}' at angle {angle_expr}.",
+        }
+
+    def _action_create_midplane(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Midplane: sits halfway between two selected faces or construction planes."""
+        root = design.rootComponent
+        plane_one = self._resolve_plane(design, params["plane_one"])
+        plane_two = self._resolve_plane(design, params["plane_two"])
+
+        cplanes = root.constructionPlanes
+        plane_input = cplanes.createInput()
+        plane_input.setByTwoPlanes(plane_one, plane_two)
+        plane = cplanes.add(plane_input)
+        full_name = self._register_plane(plane, str(params.get("name", "Midplane")), "Midplane")
+
+        health = inspect_feature_health(plane, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "create_midplane",
+            "name": full_name,
+            "health": health,
+            "message": f"Created Midplane '{full_name}' between two planes/faces.",
+        }
+
+    def _action_create_plane_through_two_edges(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Plane Through Two Edges: defined by two coplanar straight edges or axes."""
+        root = design.rootComponent
+        edge_one = self._resolve_linear_entity(design, params["edge_one"])
+        edge_two = self._resolve_linear_entity(design, params["edge_two"])
+
+        cplanes = root.constructionPlanes
+        plane_input = cplanes.createInput()
+        plane_input.setByTwoEdges(edge_one, edge_two)
+        plane = cplanes.add(plane_input)
+        full_name = self._register_plane(plane, str(params.get("name", "TwoEdges_Plane")), "TwoEdges_Plane")
+
+        health = inspect_feature_health(plane, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "create_plane_through_two_edges",
+            "name": full_name,
+            "health": health,
+            "message": f"Created Plane Through Two Edges '{full_name}'.",
+        }
+
+    def _action_create_plane_through_three_points(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Plane Through Three Points: defined by three non-collinear vertices, points, or [x, y, z] mm coords."""
+        root = design.rootComponent
+        p1 = self._resolve_point_entity(design, params["point_one"])
+        p2 = self._resolve_point_entity(design, params["point_two"])
+        p3 = self._resolve_point_entity(design, params["point_three"])
+
+        cplanes = root.constructionPlanes
+        plane_input = cplanes.createInput()
+        plane_input.setByThreePoints(p1, p2, p3)
+        plane = cplanes.add(plane_input)
+        full_name = self._register_plane(plane, str(params.get("name", "ThreePoints_Plane")), "ThreePoints_Plane")
+
+        health = inspect_feature_health(plane, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "create_plane_through_three_points",
+            "name": full_name,
+            "health": health,
+            "message": f"Created Plane Through Three Points '{full_name}'.",
+        }
+
+    def _action_create_tangent_plane_at_point(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Tangent Plane at Point: tangent to a curved face pinned at a specific vertex or point."""
+        root = design.rootComponent
+        face = self._resolve_entity_token(design, params["tangent_face"])
+        if face is None:
+            return {
+                "ok": False,
+                "action": "create_tangent_plane_at_point",
+                "message": "Could not resolve 'tangent_face'. Select a curved face and send selection first.",
+            }
+        point = self._resolve_point_entity(design, params["point"])
+
+        cplanes = root.constructionPlanes
+        plane_input = cplanes.createInput()
+        plane_input.setByTangentAtPoint(face, point)
+        plane = cplanes.add(plane_input)
+        full_name = self._register_plane(plane, str(params.get("name", "TangentPoint_Plane")), "TangentPoint_Plane")
+
+        health = inspect_feature_health(plane, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "create_tangent_plane_at_point",
+            "name": full_name,
+            "health": health,
+            "message": f"Created Tangent Plane at Point '{full_name}'.",
+        }
+
+    def _action_create_plane_along_path(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Plane Along Path: perpendicular to an edge or sketch curve at a ratio (0..1) or physical distance."""
+        root = design.rootComponent
+        path_entity = self._resolve_entity_token(design, params["path"])
+        if path_entity is None:
+            # Also allow referencing a sketch line by name/index if passed as linear entity.
+            try:
+                path_entity = self._resolve_linear_entity(design, params["path"])
+            except ValueError:
+                return {
+                    "ok": False,
+                    "action": "create_plane_along_path",
+                    "message": "Could not resolve 'path'. Select a sketch curve or edge and send selection first.",
+                }
+
+        raw_dist = params["distance"]
+        dist_expr = str(raw_dist)
+        if isinstance(raw_dist, (int, float)) and not isinstance(raw_dist, bool):
+            val_input = self._adsk.core.ValueInput.createByReal(float(raw_dist))
+        else:
+            val_input = self._adsk.core.ValueInput.createByString(dist_expr)
+
+        cplanes = root.constructionPlanes
+        plane_input = cplanes.createInput()
+        plane_input.setByDistanceOnPath(path_entity, val_input)
+        plane = cplanes.add(plane_input)
+        full_name = self._register_plane(plane, str(params.get("name", "Path_Plane")), "Path_Plane")
+
+        fusion_mod = self._adsk.fusion
+        if hasattr(fusion_mod, "DistanceOnPathConstructionPlaneDefinition"):
+            defn = fusion_mod.DistanceOnPathConstructionPlaneDefinition.cast(getattr(plane, "definition", None))
+            if defn is not None and getattr(defn, "distance", None) is not None and isinstance(raw_dist, str):
+                defn.distance.expression = dist_expr
+
+        health = inspect_feature_health(plane, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "create_plane_along_path",
+            "name": full_name,
+            "distance_expression": dist_expr,
+            "health": health,
+            "message": f"Created Plane Along Path '{full_name}' at {dist_expr}.",
+        }
+
     def _action_create_sketch(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Create a new sketch on XY, XZ, YZ, or a planar face referenced by entityToken."""
+        """Create a new sketch on XY, XZ, YZ, any named construction plane, or a planar face entityToken."""
         root = design.rootComponent
         plane_spec = str(params.get("plane", "XY"))
-        plane_entity = None
-
-        if params.get("entity_token") and hasattr(design, "findEntityByToken"):
-            resolved = design.findEntityByToken(str(params["entity_token"]))
-            if resolved:
-                plane_entity = resolved[0]
-
+        plane_entity = self._resolve_entity_token(design, params.get("entity_token"))
         if plane_entity is None:
-            upper = plane_spec.upper()
-            if upper == "XZ":
-                plane_entity = root.xZConstructionPlane
-            elif upper == "YZ":
-                plane_entity = root.yZConstructionPlane
-            elif upper == "XY":
-                plane_entity = root.xYConstructionPlane
-            elif hasattr(design, "findEntityByToken"):
-                resolved = design.findEntityByToken(plane_spec)
-                if resolved:
-                    plane_entity = resolved[0]
-            if plane_entity is None:
-                plane_entity = root.xYConstructionPlane
+            plane_entity = self._resolve_plane(design, plane_spec, default_xy=True)
 
         sketch = root.sketches.add(plane_entity)
         raw_name = str(params.get("name", "Sketch"))
@@ -890,3 +1225,9 @@ class ParametricBuilder:
 
     def _action_get_physical_properties(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         return get_physical_properties(design, params.get("entity_tokens"))
+
+    def _action_analyze_mesh_file(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        return analyze_mesh_file(
+            str(params["file_path"]),
+            source_unit=str(params.get("unit", "mm")),
+        )

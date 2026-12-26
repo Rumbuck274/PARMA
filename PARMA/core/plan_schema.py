@@ -16,6 +16,14 @@ from typing import Any, Dict, List, Optional, Tuple
 MUTATING_ACTIONS = frozenset(
     {
         "upsert_parameter",
+        "create_offset_plane",
+        "create_plane_at_angle",
+        "create_tangent_plane",
+        "create_midplane",
+        "create_plane_through_two_edges",
+        "create_plane_through_three_points",
+        "create_tangent_plane_at_point",
+        "create_plane_along_path",
         "create_sketch",
         "sketch_rectangle_centred",
         "sketch_circle",
@@ -36,6 +44,7 @@ NON_MUTATING_ACTIONS = frozenset(
         "read_model_summary",
         "check_interference",
         "get_physical_properties",
+        "analyze_mesh_file",
     }
 )
 
@@ -75,6 +84,14 @@ FORBIDDEN_EXPRESSION_TOKENS = (
 # Required keys inside each step's "params" object, keyed by action name.
 REQUIRED_STEP_PARAMS: Dict[str, Tuple[str, ...]] = {
     "upsert_parameter": ("name", "expression", "comment"),
+    "create_offset_plane": ("name", "plane", "offset"),
+    "create_plane_at_angle": ("name", "linear_entity", "angle"),
+    "create_tangent_plane": ("name", "tangent_face", "angle", "reference_plane"),
+    "create_midplane": ("name", "plane_one", "plane_two"),
+    "create_plane_through_two_edges": ("name", "edge_one", "edge_two"),
+    "create_plane_through_three_points": ("name", "point_one", "point_two", "point_three"),
+    "create_tangent_plane_at_point": ("name", "tangent_face", "point"),
+    "create_plane_along_path": ("name", "path", "distance"),
     "create_sketch": ("name", "plane"),
     "sketch_rectangle_centred": ("sketch", "width", "height"),
     "sketch_circle": ("sketch", "diameter"),
@@ -89,6 +106,7 @@ REQUIRED_STEP_PARAMS: Dict[str, Tuple[str, ...]] = {
     "read_model_summary": (),
     "check_interference": (),
     "get_physical_properties": (),
+    "analyze_mesh_file": ("file_path",),
 }
 
 
@@ -203,6 +221,8 @@ def validate_step(step: Any, index: int, review_only: bool = False) -> Tuple[Opt
 
     step_id = str(step.get("id", f"step_{index + 1}")).strip() or f"step_{index + 1}"
     label = str(step.get("label", action.replace("_", " ").title())).strip()
+    # Optional plain-English teaching note explaining why this step is performed in Fusion.
+    explanation = str(step.get("explanation", "")).strip()
     params = step.get("params", {})
     if not isinstance(params, dict):
         errors.append(f"Step #{index + 1} ('{action}') params must be a JSON object.")
@@ -215,7 +235,7 @@ def validate_step(step: Any, index: int, review_only: bool = False) -> Tuple[Opt
         if req_key not in params or val is None or is_blank_str:
             errors.append(f"Step #{index + 1} ('{action}') is missing required field '{req_key}'.")
 
-    # Validate expression fields inside step params so every dimension/distance is safe.
+    # Validate expression fields inside step params so every dimension, offset, or angle is safe.
     expr_fields = (
         "expression",
         "width",
@@ -224,6 +244,8 @@ def validate_step(step: Any, index: int, review_only: bool = False) -> Tuple[Opt
         "distance",
         "radius",
         "taper_angle",
+        "offset",
+        "angle",
     )
     for field in expr_fields:
         if field in params and params[field] not in (None, ""):
@@ -259,6 +281,7 @@ def validate_step(step: Any, index: int, review_only: bool = False) -> Tuple[Opt
         "id": step_id,
         "action": action,
         "label": label,
+        "explanation": explanation,
         "params": params,
     }, []
 

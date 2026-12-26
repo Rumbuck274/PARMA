@@ -111,15 +111,22 @@ def read_model_summary(design: Any, max_timeline_items: int = 80) -> Dict[str, A
                 }
             )
 
-    # Collect root component sketches and B-Rep bodies (with entityTokens for targeting).
+    # Collect root component sketches, construction planes, B-Rep bodies, and mesh bodies.
     root = getattr(design, "rootComponent", None)
     sketches: List[str] = []
+    construction_planes: List[str] = []
     bodies: List[Dict[str, Any]] = []
+    mesh_bodies: List[Dict[str, Any]] = []
     if root is not None:
         root_sketches = getattr(root, "sketches", None)
         if root_sketches is not None:
             for idx in range(getattr(root_sketches, "count", 0)):
                 sketches.append(getattr(root_sketches.item(idx), "name", f"Sketch_{idx}"))
+
+        root_planes = getattr(root, "constructionPlanes", None)
+        if root_planes is not None:
+            for idx in range(getattr(root_planes, "count", 0)):
+                construction_planes.append(getattr(root_planes.item(idx), "name", f"Plane_{idx}"))
 
         root_bodies = getattr(root, "bRepBodies", None)
         if root_bodies is not None:
@@ -133,6 +140,17 @@ def read_model_summary(design: Any, max_timeline_items: int = 80) -> Dict[str, A
                     }
                 )
 
+        root_meshes = getattr(root, "meshBodies", None)
+        if root_meshes is not None:
+            for idx in range(getattr(root_meshes, "count", 0)):
+                mesh = root_meshes.item(idx)
+                mesh_bodies.append(
+                    {
+                        "name": getattr(mesh, "name", f"MeshBody_{idx}"),
+                        "entity_token": getattr(mesh, "entityToken", ""),
+                    }
+                )
+
     return {
         "design_name": getattr(getattr(design, "parentDocument", None), "name", "Untitled"),
         "parametric": is_parametric,
@@ -143,7 +161,9 @@ def read_model_summary(design: Any, max_timeline_items: int = 80) -> Dict[str, A
         "timeline_marker": getattr(timeline, "markerPosition", 0) if timeline is not None else 0,
         "timeline": timeline_items,
         "sketches": sketches,
+        "construction_planes": construction_planes,
         "bodies": bodies,
+        "mesh_bodies": mesh_bodies,
     }
 
 
