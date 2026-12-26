@@ -94,19 +94,46 @@ PARMA keeps all user data completely outside the add-in folder and git repositor
 
 API keys are entered through masked password inputs in the **Settings** dialog, are never echoed back in full to chat transcripts or logs, are never written to Fusion document attributes, and are excluded from git and release zips.
 
+### Built-In AI & LLM Providers
+
+PARMA ships with **21 pure-stdlib adapters** covering all major publicly available cloud and local LLM APIs (zero pip packages required):
+
+| Provider | Adapter ID | Wire Protocol | Vision Screenshots | Default Model |
+| :--- | :--- | :--- | :---: | :--- |
+| **OpenAI** | `openai` | OpenAI `/v1/chat/completions` | Yes | `gpt-4.1` |
+| **Anthropic Claude** | `anthropic` | Native `/v1/messages` (`x-api-key`) | Yes | `claude-sonnet-4-20250514` |
+| **Google Gemini** | `google_gemini` | Native `:generateContent` (`x-goog-api-key`) | Yes | `gemini-2.5-pro` |
+| **xAI (Grok)** | `xai` | OpenAI-compatible | Yes | `grok-3` |
+| **Mistral AI** | `mistral` | OpenAI-compatible | Yes | `mistral-large-latest` |
+| **DeepSeek** | `deepseek` | OpenAI-compatible | No | `deepseek-chat` |
+| **Cohere** | `cohere` | Native `/v2/chat` | No | `command-a-03-2025` |
+| **Azure OpenAI Service** | `azure_openai` | Native deployment URL (`api-key`) | Yes | `gpt-4o` (deployment) |
+| **Groq Cloud** | `groq` | OpenAI-compatible | Yes | `llama-3.3-70b-versatile` |
+| **OpenRouter** | `openrouter` | OpenAI-compatible (200+ models) | Yes | `anthropic/claude-sonnet-4` |
+| **Perplexity** | `perplexity` | OpenAI-compatible | No | `sonar-pro` |
+| **Together AI** | `together` | OpenAI-compatible | Yes | `meta-llama/Llama-3.3-70B-Instruct-Turbo` |
+| **Fireworks AI** | `fireworks` | OpenAI-compatible | Yes | `accounts/fireworks/models/llama-v3p3-70b-instruct` |
+| **Cerebras Inference** | `cerebras` | OpenAI-compatible | No | `llama-3.3-70b` |
+| **SambaNova Cloud** | `sambanova` | OpenAI-compatible | No | `Meta-Llama-3.3-70B-Instruct` |
+| **Alibaba Qwen (DashScope)** | `qwen_dashscope` | OpenAI-compatible | Yes | `qwen-max` |
+| **NVIDIA NIM** | `nvidia_nim` | OpenAI-compatible | No | `meta/llama-3.3-70b-instruct` |
+| **Hugging Face Router** | `huggingface` | OpenAI-compatible | No | `Qwen/Qwen2.5-Coder-32B-Instruct` |
+| **GitHub Models** | `github_models` | OpenAI-compatible | Yes | `gpt-4o` |
+| **Ollama Local (Native)** | `ollama_native` | Native local `/api/chat` (no key needed) | Yes | `qwen2.5-coder:7b` |
+| **Custom OpenAI-Compatible** | `openai_compatible` | Any local/self-hosted server (LM Studio, vLLM, llama.cpp, LocalAI) | Yes | `qwen2.5-coder:7b` |
+
 ### Quick Setup Examples
 
 - **Local Ollama (free, completely offline):**
-  - Provider: `OpenAI-Compatible / Local (Ollama, LM Studio)`
-  - Endpoint URL: `http://127.0.0.1:11434/v1/chat/completions`
-  - API Key: *(leave blank)*
+  - Provider: `Ollama Local (Native /api/chat)`
+  - Endpoint URL: `http://127.0.0.1:11434/api/chat`
   - Model Name: `qwen2.5-coder:7b` (or any model you have pulled in Ollama)
-- **Local LM Studio:**
+- **Local LM Studio / vLLM / llama.cpp:**
+  - Provider: `OpenAI-Compatible / Custom Local (LM Studio, vLLM, llama.cpp)`
   - Endpoint URL: `http://127.0.0.1:1234/v1/chat/completions`
   - API Key: *(leave blank)*
-- **Cloud OpenAI-Compatible Endpoint:**
-  - Endpoint URL: `https://api.openai.com/v1/chat/completions` (or your preferred OpenAI-compatible provider URL)
-  - API Key: Your personal API key (saved locally in `~/.parma/config.json`)
+- **Any Cloud API (OpenAI, Anthropic, Google Gemini, xAI, Mistral, DeepSeek, Groq, OpenRouter, etc.):**
+  - Pick the provider from the dropdown, open **Settings**, paste your personal API key (saved strictly locally in `~/.parma/config.json`), and click **Save Locally**.
 
 ---
 

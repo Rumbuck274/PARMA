@@ -1,9 +1,8 @@
 """Pure-stdlib OpenAI-compatible REST adapter for cloud and local AI servers.
 
 Works out of the box with OpenAI-compatible /chat/completions endpoints,
-including local Ollama (http://127.0.0.1:11434/v1/chat/completions) and
-LM Studio (http://127.0.0.1:1234/v1/chat/completions), using only Python's
-standard library urllib.request.
+including local Ollama, LM Studio, vLLM, llama.cpp, LocalAI, and cloud APIs,
+using only Python's standard library urllib.request.
 """
 
 from __future__ import annotations
@@ -13,7 +12,7 @@ import json
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from PARMA.core.plan_schema import extract_plan_from_response
 from PARMA.providers.base import BaseProvider
@@ -23,8 +22,11 @@ class OpenAICompatibleProvider(BaseProvider):
     """Reference adapter for OpenAI-compatible chat completion APIs."""
 
     id = "openai_compatible"
-    name = "OpenAI-Compatible / Local (Ollama, LM Studio)"
+    name = "OpenAI-Compatible / Custom Local (LM Studio, vLLM, llama.cpp)"
     supports_vision = True
+    default_endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+    default_model = "qwen2.5-coder:7b"
+    require_api_key = False
     config_schema = [
         {
             "key": "endpoint_url",
@@ -56,6 +58,13 @@ class OpenAICompatibleProvider(BaseProvider):
         },
     ]
 
+    def __init__(self, urlopen_fn: Optional[Callable[..., Any]] = None) -> None:
+        self._urlopen = urlopen_fn or urllib.request.urlopen
+
+    def extra_headers(self, config: Dict[str, Any]) -> Dict[str, str]:
+        """Hook for subclasses needing provider-specific HTTP headers."""
+        return {}
+
     def send_turn(
         self,
         messages: List[Dict[str, str]],
@@ -66,15 +75,18 @@ class OpenAICompatibleProvider(BaseProvider):
     ) -> Dict[str, Any]:
         raw_endpoint = config.get("endpoint_url")
         if raw_endpoint is None:
-            raw_endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+            raw_endpoint = self.default_endpoint
         endpoint = str(raw_endpoint).strip()
         if not endpoint:
-            raise ValueError("Endpoint URL is required in PARMA Settings.")
+            raise ValueError(f"Endpoint URL is required in PARMA Settings for {self.name}.")
         if endpoint.endswith("/v1"):
             endpoint = endpoint + "/chat/completions"
 
-        model = str(config.get("model") or "qwen2.5-coder:7b").strip()
+        model = str(config.get("model") or self.default_model).strip()
         api_key = str(config.get("api_key") or "").strip()
+        if self.require_api_key and not api_key:
+            raise ValueError(f"An API key is required in PARMA Settings for {self.name}.")
+
         timeout = max(5, int(config.get("timeout_seconds") or 60))
 
         api_messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -122,11 +134,12 @@ class OpenAICompatibleProvider(BaseProvider):
         }
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        headers.update(self.extra_headers(config))
 
         req = urllib.request.Request(endpoint, data=payload_bytes, headers=headers, method="POST")
 
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with self._urlopen(req, timeout=timeout) as resp:
                 raw_bytes = resp.read()
                 status_code = getattr(resp, "status", 200)
         except urllib.error.HTTPError as exc:
@@ -135,20 +148,20 @@ class OpenAICompatibleProvider(BaseProvider):
                 err_body = exc.read().decode("utf-8", errors="replace")[:400]
             except Exception:
                 pass
-            raise RuntimeError(f"AI endpoint returned HTTP {exc.code}: {err_body or exc.reason}") from None
+            raise RuntimeError(f"{self.name} returned HTTP {exc.code}: {err_body or exc.reason}") from None
         except urllib.error.URLError as exc:
-            raise RuntimeError(f"Could not reach AI endpoint '{endpoint}': {exc.reason}") from None
+            raise RuntimeError(f"Could not reach {self.name} endpoint '{endpoint}': {exc.reason}") from None
         except TimeoutError:
-            raise RuntimeError(f"AI request timed out after {timeout} seconds.") from None
+            raise RuntimeError(f"{self.name} request timed out after {timeout} seconds.") from None
 
         try:
             parsed = json.loads(raw_bytes.decode("utf-8"))
         except json.JSONDecodeError as exc:
-            raise RuntimeError(f"AI endpoint returned invalid JSON: {exc}") from None
+            raise RuntimeError(f"{self.name} returned invalid JSON: {exc}") from None
 
         choices = parsed.get("choices") or []
         if not choices:
-            raise RuntimeError("AI response did not contain any choices.")
+            raise RuntimeError(f"{self.name} response did not contain any choices.")
 
         raw_content = choices[0].get("message", {}).get("content", "")
         if isinstance(raw_content, list):
@@ -161,6 +174,7 @@ class OpenAICompatibleProvider(BaseProvider):
             "reply": reply,
             "plan": plan,
             "raw_meta": {
+                "provider": self.id,
                 "status": status_code,
                 "model": parsed.get("model", model),
                 "usage": parsed.get("usage", {}),

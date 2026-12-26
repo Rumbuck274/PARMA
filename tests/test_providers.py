@@ -1,7 +1,9 @@
-"""Unit tests for provider discovery, local-only key isolation, and error handling."""
+"""Unit tests for provider discovery, local-only key isolation, and all built-in adapters."""
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import stat
 import tempfile
@@ -9,8 +11,53 @@ import unittest
 from pathlib import Path
 
 from PARMA.core.config_store import ConfigStore, mask_secret
+from PARMA.providers.anthropic_provider import AnthropicProvider
+from PARMA.providers.azure_openai_provider import AzureOpenAIProvider
 from PARMA.providers.base import discover_providers
+from PARMA.providers.cloud_providers import OpenAIProvider, OpenRouterProvider
+from PARMA.providers.cohere_provider import CohereProvider
+from PARMA.providers.gemini_provider import GeminiProvider
+from PARMA.providers.ollama_provider import OllamaNativeProvider
 from PARMA.providers.openai_compatible import OpenAICompatibleProvider
+
+EXPECTED_BUILTIN_IDS = {
+    "openai_compatible",
+    "openai",
+    "anthropic",
+    "google_gemini",
+    "cohere",
+    "azure_openai",
+    "ollama_native",
+    "xai",
+    "mistral",
+    "deepseek",
+    "groq",
+    "openrouter",
+    "perplexity",
+    "together",
+    "fireworks",
+    "cerebras",
+    "sambanova",
+    "qwen_dashscope",
+    "nvidia_nim",
+    "huggingface",
+    "github_models",
+}
+
+
+class _FakeHTTPResp:
+    def __init__(self, data: dict, status: int = 200) -> None:
+        self._bytes = json.dumps(data).encode("utf-8")
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._bytes
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
 
 
 class TestProvidersAndConfigIsolation(unittest.TestCase):
@@ -30,16 +77,13 @@ class TestProvidersAndConfigIsolation(unittest.TestCase):
                 }
             )
 
-            # Raw config keeps the real key locally.
             raw = store.get_provider_config("openai_compatible")
             self.assertEqual(raw["api_key"], "sk-local-secret-9876")
 
-            # Sanitised config never exposes the full key.
             sanitised = store.get_sanitised_config()
             self.assertEqual(sanitised["providers"]["openai_compatible"]["api_key"], "****9876")
             self.assertNotIn("sk-local-secret", str(sanitised))
 
-            # Updating with masked placeholder preserves existing stored key.
             store.update_settings(
                 {
                     "providers": {
@@ -58,12 +102,11 @@ class TestProvidersAndConfigIsolation(unittest.TestCase):
                 mode = stat.S_IMODE(store.config_path.stat().st_mode)
                 self.assertEqual(mode, 0o600)
 
-    def test_discover_builtin_and_user_providers_with_error_isolation(self) -> None:
+    def test_discover_all_builtin_and_user_providers_with_error_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             user_dir = Path(tmp) / "providers"
             user_dir.mkdir(parents=True, exist_ok=True)
 
-            # Valid custom user provider
             (user_dir / "custom_local.py").write_text(
                 "from PARMA.providers.base import BaseProvider\n"
                 "class CustomLocal(BaseProvider):\n"
@@ -75,12 +118,11 @@ class TestProvidersAndConfigIsolation(unittest.TestCase):
                 "        return {'reply': 'ok', 'plan': None, 'raw_meta': {}}\n",
                 encoding="utf-8",
             )
-
-            # Broken user provider should produce a warning without crashing discovery
             (user_dir / "broken_adapter.py").write_text("this is invalid python syntax !!!", encoding="utf-8")
 
             providers, warnings = discover_providers(user_providers_dir=user_dir)
-            self.assertIn("openai_compatible", providers)
+            for pid in EXPECTED_BUILTIN_IDS:
+                self.assertIn(pid, providers, f"Missing built-in provider '{pid}'")
             self.assertIn("custom_local", providers)
             self.assertNotIn("template_example", providers)
             self.assertEqual(len(warnings), 1)
@@ -95,6 +137,126 @@ class TestProvidersAndConfigIsolation(unittest.TestCase):
                 system_prompt="sys",
                 config={"endpoint_url": ""},
             )
+
+    def test_cloud_provider_requires_api_key_and_openrouter_headers(self) -> None:
+        openai = OpenAIProvider()
+        with self.assertRaises(ValueError):
+            openai.send_turn([{"role": "user", "content": "hi"}], {}, "sys", {"api_key": ""})
+
+        captured = {}
+
+        def fake_urlopen(req, timeout=60):
+            captured["url"] = req.full_url
+            captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+            return _FakeHTTPResp(
+                {"choices": [{"message": {"content": '{"reply": "Ready.", "plan": null}'}}]}
+            )
+
+        router = OpenRouterProvider(urlopen_fn=fake_urlopen)
+        res = router.send_turn([{"role": "user", "content": "hi"}], {}, "sys", {"api_key": "or-test-key"})
+        self.assertEqual(res["reply"], "Ready.")
+        self.assertEqual(captured["url"], "https://openrouter.ai/api/v1/chat/completions")
+        self.assertEqual(captured["headers"]["x-title"], "PARMA Fusion Add-In")
+        self.assertEqual(captured["headers"]["authorization"], "Bearer or-test-key")
+
+    def test_anthropic_native_adapter_headers_and_vision(self) -> None:
+        captured = {}
+
+        def fake_urlopen(req, timeout=60):
+            captured["url"] = req.full_url
+            captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeHTTPResp(
+                {"model": "claude-sonnet-4-20250514", "content": [{"type": "text", "text": '{"reply": "Checked.", "plan": null}'}]}
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "view.png"
+            png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            provider = AnthropicProvider(urlopen_fn=fake_urlopen)
+            res = provider.send_turn(
+                [{"role": "user", "content": "Inspect this"}],
+                {"review_only": True},
+                "system prompt",
+                {"api_key": "sk-ant-test"},
+                image_path=str(png),
+            )
+        self.assertEqual(res["reply"], "Checked.")
+        self.assertEqual(captured["headers"]["x-api-key"], "sk-ant-test")
+        self.assertEqual(captured["headers"]["anthropic-version"], "2023-06-01")
+        self.assertEqual(captured["body"]["messages"][0]["content"][0]["type"], "image")
+
+    def test_gemini_native_adapter_headers_and_vision(self) -> None:
+        captured = {}
+
+        def fake_urlopen(req, timeout=60):
+            captured["url"] = req.full_url
+            captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeHTTPResp(
+                {"candidates": [{"content": {"parts": [{"text": '{"reply": "Gemini ok.", "plan": null}'}]}}]}
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "view.png"
+            png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            provider = GeminiProvider(urlopen_fn=fake_urlopen)
+            res = provider.send_turn(
+                [{"role": "user", "content": "Review"}],
+                {},
+                "sys",
+                {"api_key": "gem-test-key", "model": "gemini-2.5-pro"},
+                image_path=str(png),
+            )
+        self.assertEqual(res["reply"], "Gemini ok.")
+        self.assertIn("/models/gemini-2.5-pro:generateContent", captured["url"])
+        self.assertEqual(captured["headers"]["x-goog-api-key"], "gem-test-key")
+        self.assertIn("inline_data", captured["body"]["contents"][0]["parts"][1])
+
+    def test_cohere_azure_and_ollama_native_adapters(self) -> None:
+        # Cohere
+        cohere_req = {}
+
+        def fake_cohere(req, timeout=60):
+            cohere_req["url"] = req.full_url
+            return _FakeHTTPResp({"message": {"content": [{"type": "text", "text": '{"reply": "Cohere ok.", "plan": null}'}]}})
+
+        res_c = CohereProvider(urlopen_fn=fake_cohere).send_turn(
+            [{"role": "user", "content": "hi"}], {}, "sys", {"api_key": "co-key"}
+        )
+        self.assertEqual(res_c["reply"], "Cohere ok.")
+        self.assertEqual(cohere_req["url"], "https://api.cohere.com/v2/chat")
+
+        # Azure OpenAI
+        azure_req = {}
+
+        def fake_azure(req, timeout=60):
+            azure_req["url"] = req.full_url
+            azure_req["headers"] = {k.lower(): v for k, v in req.header_items()}
+            return _FakeHTTPResp({"choices": [{"message": {"content": '{"reply": "Azure ok.", "plan": null}'}}]})
+
+        res_a = AzureOpenAIProvider(urlopen_fn=fake_azure).send_turn(
+            [{"role": "user", "content": "hi"}],
+            {},
+            "sys",
+            {"resource_endpoint": "https://demo.openai.azure.com", "deployment": "gpt4o", "api_key": "az-key"},
+        )
+        self.assertEqual(res_a["reply"], "Azure ok.")
+        self.assertEqual(azure_req["headers"]["api-key"], "az-key")
+        self.assertIn("/openai/deployments/gpt4o/chat/completions?api-version=", azure_req["url"])
+
+        # Ollama Native
+        ollama_req = {}
+
+        def fake_ollama(req, timeout=120):
+            ollama_req["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeHTTPResp({"model": "qwen2.5-coder:7b", "message": {"content": '{"reply": "Ollama ok.", "plan": null}'}})
+
+        res_o = OllamaNativeProvider(urlopen_fn=fake_ollama).send_turn(
+            [{"role": "user", "content": "hi"}], {}, "sys", {}
+        )
+        self.assertEqual(res_o["reply"], "Ollama ok.")
+        self.assertFalse(ollama_req["body"]["stream"])
 
     def test_mask_secret_helper(self) -> None:
         self.assertEqual(mask_secret(""), "")
