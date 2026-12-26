@@ -1,0 +1,763 @@
+"""Parametric CAD builder, health checker, timeline grouper, and undo/redo helpers.
+
+Executes only validated, user-approved structured JSON plans through Autodesk
+Fusion's native parametric API so full history is captured on the timeline,
+dimensions remain linked to named User Parameters, and native Undo/Redo works.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Optional
+
+try:
+    import adsk.core  # type: ignore
+    import adsk.fusion  # type: ignore
+except ImportError:  # pragma: no cover - unit tests run outside Fusion
+    adsk = None
+
+from .context_reader import check_interference, get_physical_properties, read_model_summary
+from .exporter import export_sketch_dxf, export_step, export_stl
+from .plan_schema import plan_has_mutations, validate_plan
+
+
+def _adsk_module(adsk_override: Any = None) -> Any:
+    return adsk_override if adsk_override is not None else adsk
+
+
+def _clean_label(raw: str, fallback: str = "Feature") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", (raw or "").strip()).strip("_")
+    return cleaned[:48] if cleaned else fallback
+
+
+def check_parametric_design(design: Any, adsk_mod: Any = None) -> Dict[str, Any]:
+    """Verify Capture Design History is enabled without mutating designType."""
+    mod = _adsk_module(adsk_mod)
+    if design is None:
+        return {"ok": False, "message": "No active Fusion design is open."}
+
+    parametric_enum = (
+        mod.fusion.DesignTypes.ParametricDesignType
+        if mod is not None and hasattr(mod, "fusion")
+        else 1
+    )
+    if getattr(design, "designType", None) != parametric_enum:
+        return {
+            "ok": False,
+            "message": (
+                "Capture Design History is currently turned off (Direct Modelling mode). "
+                "Please right-click the top-level document component in the Browser and "
+                "select 'Capture Design History' manually before applying parametric steps."
+            ),
+        }
+    return {"ok": True, "message": "Parametric design history is active."}
+
+
+def inspect_feature_health(feature: Any, adsk_mod: Any = None) -> Dict[str, Any]:
+    """Inspect feature.healthState and errorOrWarningMessage after a step runs."""
+    mod = _adsk_module(adsk_mod)
+    state = getattr(feature, "healthState", None)
+    message = str(getattr(feature, "errorOrWarningMessage", "") or "").strip()
+
+    healthy_val = 0
+    warning_val = 1
+    error_val = 2
+    if mod is not None and hasattr(mod, "fusion") and hasattr(mod.fusion, "FeatureHealthStates"):
+        states = mod.fusion.FeatureHealthStates
+        healthy_val = states.HealthyFeatureHealthState
+        warning_val = states.WarningFeatureHealthState
+        error_val = states.ErrorFeatureHealthState
+
+    if state == error_val:
+        status = "error"
+    elif state == warning_val:
+        status = "warning"
+    elif state == healthy_val or state is None:
+        status = "healthy"
+    else:
+        status = "unknown"
+
+    return {
+        "status": status,
+        "healthy": status == "healthy",
+        "warning": status == "warning",
+        "error": status == "error",
+        "message": message,
+        "feature_name": str(getattr(feature, "name", "")),
+    }
+
+
+def timeline_step_back(design: Any, steps: int = 1, prune: bool = False) -> Dict[str, Any]:
+    """Roll the parametric timeline marker backwards; optionally prune only when requested."""
+    if design is None or not hasattr(design, "timeline") or design.timeline is None:
+        return {"ok": False, "message": "No parametric timeline is available."}
+
+    timeline = design.timeline
+    before = int(getattr(timeline, "markerPosition", 0))
+    if before <= 0:
+        return {"ok": True, "marker_before": before, "marker_after": before, "pruned": False, "message": "Timeline is already at the beginning."}
+
+    target = max(0, before - max(1, int(steps)))
+    if steps == 1 and hasattr(timeline, "moveToPreviousStep"):
+        timeline.moveToPreviousStep()
+    else:
+        timeline.markerPosition = target
+
+    pruned = False
+    if prune and hasattr(timeline, "deleteAllAfterMarker"):
+        timeline.deleteAllAfterMarker()
+        pruned = True
+
+    after = int(getattr(timeline, "markerPosition", target))
+    return {
+        "ok": True,
+        "marker_before": before,
+        "marker_after": after,
+        "pruned": pruned,
+        "message": (
+            f"Rolled timeline back from {before} to {after} and pruned later steps."
+            if pruned
+            else f"Rolled timeline marker back from {before} to {after}."
+        ),
+    }
+
+
+def timeline_step_forward(design: Any, steps: int = 1) -> Dict[str, Any]:
+    """Advance the parametric timeline marker forward safely."""
+    if design is None or not hasattr(design, "timeline") or design.timeline is None:
+        return {"ok": False, "message": "No parametric timeline is available."}
+
+    timeline = design.timeline
+    before = int(getattr(timeline, "markerPosition", 0))
+    total = int(getattr(timeline, "count", before))
+    target = min(total, before + max(1, int(steps)))
+    if steps == 1 and hasattr(timeline, "moveToNextStep"):
+        timeline.moveToNextStep()
+    else:
+        timeline.markerPosition = target
+    after = int(getattr(timeline, "markerPosition", target))
+    return {
+        "ok": True,
+        "marker_before": before,
+        "marker_after": after,
+        "message": f"Advanced timeline marker from {before} to {after}.",
+    }
+
+
+def trigger_native_undo(ui: Any) -> Dict[str, Any]:
+    """Trigger Fusion's native UndoCommand asynchronously.
+
+    CommandDefinition.execute() runs after the current handler exits, so we
+    honestly report status='issued' and verified=False.
+    """
+    if ui is None or not hasattr(ui, "commandDefinitions"):
+        return {"status": "unavailable", "verified": False, "command": "UndoCommand", "message": "Fusion UI is unavailable."}
+    cmd = ui.commandDefinitions.itemById("UndoCommand")
+    if cmd is None:
+        return {"status": "unavailable", "verified": False, "command": "UndoCommand", "message": "UndoCommand was not found."}
+    cmd.execute()
+    return {
+        "status": "issued",
+        "verified": False,
+        "command": "UndoCommand",
+        "message": "Issued native Fusion UndoCommand (executes asynchronously).",
+    }
+
+
+def trigger_native_redo(ui: Any) -> Dict[str, Any]:
+    """Trigger Fusion's native RedoCommand asynchronously."""
+    if ui is None or not hasattr(ui, "commandDefinitions"):
+        return {"status": "unavailable", "verified": False, "command": "RedoCommand", "message": "Fusion UI is unavailable."}
+    cmd = ui.commandDefinitions.itemById("RedoCommand")
+    if cmd is None:
+        return {"status": "unavailable", "verified": False, "command": "RedoCommand", "message": "RedoCommand was not found."}
+    cmd.execute()
+    return {
+        "status": "issued",
+        "verified": False,
+        "command": "RedoCommand",
+        "message": "Issued native Fusion RedoCommand (executes asynchronously).",
+    }
+
+
+class ParametricBuilder:
+    """Executes validated PARMA plans step-by-step or in full with timeline grouping."""
+
+    def __init__(self, adsk_override: Any = None) -> None:
+        self._adsk = _adsk_module(adsk_override)
+        self.turn_counter: int = 0
+        self._active_plan: Optional[Dict[str, Any]] = None
+        self._next_step_index: int = 0
+        self._parameters_applied: bool = False
+        self._turn_start_marker: Optional[int] = None
+        self._turn_prefix: str = "PARMA_01"
+        self._sketches: Dict[str, Any] = {}
+        self._last_feature: Any = None
+        self._step_results: List[Dict[str, Any]] = []
+
+    @property
+    def active_plan(self) -> Optional[Dict[str, Any]]:
+        return self._active_plan
+
+    @property
+    def next_step_index(self) -> int:
+        return self._next_step_index
+
+    def load_plan(self, raw_plan: Dict[str, Any], review_only: bool = False) -> Dict[str, Any]:
+        """Validate and stage a proposed plan for step-by-step or full execution."""
+        clean_plan = validate_plan(raw_plan, review_only=review_only)
+        self._active_plan = clean_plan
+        self._next_step_index = 0
+        self._parameters_applied = False
+        self._turn_start_marker = None
+        self._step_results = []
+        return clean_plan
+
+    def update_staged_parameters(self, parameters: List[Dict[str, Any]], review_only: bool = False) -> Dict[str, Any]:
+        """Allow inline editing of User Parameter values before applying the plan."""
+        if self._active_plan is None:
+            raise ValueError("No proposed plan is currently loaded.")
+        updated = dict(self._active_plan)
+        updated["parameters"] = parameters
+        self._active_plan = validate_plan(updated, review_only=review_only)
+        return self._active_plan
+
+    def cancel_plan(self) -> None:
+        """Discard the currently staged plan."""
+        self._active_plan = None
+        self._next_step_index = 0
+        self._parameters_applied = False
+        self._turn_start_marker = None
+        self._step_results = []
+
+    def _begin_turn_if_needed(self, design: Any) -> None:
+        if self._turn_start_marker is None:
+            self.turn_counter += 1
+            self._turn_prefix = f"PARMA_{self.turn_counter:02d}"
+            timeline = getattr(design, "timeline", None)
+            self._turn_start_marker = int(getattr(timeline, "markerPosition", 0)) if timeline is not None else 0
+
+    def _finalise_timeline_group(self, design: Any) -> Optional[str]:
+        if self._active_plan is None or self._turn_start_marker is None:
+            return None
+        timeline = getattr(design, "timeline", None)
+        if timeline is None or not hasattr(timeline, "timelineGroups"):
+            return None
+
+        start_index = self._turn_start_marker
+        end_index = int(getattr(timeline, "markerPosition", start_index))
+        if end_index > start_index:
+            group = timeline.timelineGroups.add(start_index, end_index - 1)
+            group_name = f"{self._turn_prefix}_{_clean_label(self._active_plan.get('title', 'Turn'))}"
+            group.name = group_name
+            self._turn_start_marker = None
+            return group_name
+        self._turn_start_marker = None
+        return None
+
+    def _apply_plan_parameters(self, design: Any) -> List[Dict[str, Any]]:
+        if self._active_plan is None or self._parameters_applied:
+            return []
+        applied: List[Dict[str, Any]] = []
+        for param in self._active_plan.get("parameters", []):
+            res = self._action_upsert_parameter(design, param)
+            applied.append(res)
+        self._parameters_applied = True
+        return applied
+
+    def run_next_step(self, design: Any, review_only: bool = False) -> Dict[str, Any]:
+        """Execute the next step of the staged plan and return detailed health info."""
+        if self._active_plan is None:
+            return {"ok": False, "done": True, "message": "No proposed plan is staged."}
+
+        # Re-validate with review_only to guarantee mutating plans are never executed in Review Only mode.
+        validate_plan(self._active_plan, review_only=review_only)
+
+        if plan_has_mutations(self._active_plan):
+            param_check = check_parametric_design(design, self._adsk)
+            if not param_check["ok"]:
+                return {"ok": False, "done": False, "paused": True, "message": param_check["message"]}
+
+        self._begin_turn_if_needed(design)
+        param_results = self._apply_plan_parameters(design)
+
+        steps = self._active_plan.get("steps", [])
+        if self._next_step_index >= len(steps):
+            group_name = self._finalise_timeline_group(design)
+            return {
+                "ok": True,
+                "done": True,
+                "parameters_applied": param_results,
+                "timeline_group": group_name,
+                "message": "All plan steps have completed.",
+            }
+
+        step = steps[self._next_step_index]
+        step_result = self._execute_single_step(design, step)
+        step_result["step_index"] = self._next_step_index
+        step_result["step_id"] = step["id"]
+        step_result["label"] = step["label"]
+        self._step_results.append(step_result)
+        self._next_step_index += 1
+
+        is_done = self._next_step_index >= len(steps)
+        group_name = None
+        if is_done:
+            group_name = self._finalise_timeline_group(design)
+
+        health = step_result.get("health") or {}
+        has_error = bool(health.get("error")) or not step_result.get("ok", True)
+
+        return {
+            "ok": not has_error,
+            "done": is_done,
+            "paused": has_error and not is_done,
+            "parameters_applied": param_results,
+            "step_result": step_result,
+            "timeline_group": group_name,
+            "next_step_index": self._next_step_index,
+            "total_steps": len(steps),
+            "message": step_result.get("message", "Step completed."),
+        }
+
+    def apply_all(self, design: Any, review_only: bool = False) -> Dict[str, Any]:
+        """Run all remaining steps, pausing immediately if any feature reports an error."""
+        if self._active_plan is None:
+            return {"ok": False, "done": True, "results": [], "message": "No proposed plan is staged."}
+
+        validate_plan(self._active_plan, review_only=review_only)
+
+        if plan_has_mutations(self._active_plan):
+            param_check = check_parametric_design(design, self._adsk)
+            if not param_check["ok"]:
+                return {"ok": False, "done": False, "paused": True, "results": [], "message": param_check["message"]}
+
+        results: List[Dict[str, Any]] = []
+        timeline_group = None
+
+        # Handle parameter-only plans cleanly.
+        steps = self._active_plan.get("steps", [])
+        if not steps:
+            self._begin_turn_if_needed(design)
+            param_results = self._apply_plan_parameters(design)
+            timeline_group = self._finalise_timeline_group(design)
+            return {
+                "ok": True,
+                "done": True,
+                "paused": False,
+                "parameters_applied": param_results,
+                "results": [],
+                "timeline_group": timeline_group,
+                "message": f"Updated {len(param_results)} User Parameter(s).",
+            }
+
+        while self._next_step_index < len(steps):
+            outcome = self.run_next_step(design, review_only=review_only)
+            if outcome.get("step_result"):
+                results.append(outcome["step_result"])
+            if outcome.get("timeline_group"):
+                timeline_group = outcome["timeline_group"]
+            if not outcome.get("ok", False):
+                return {
+                    "ok": False,
+                    "done": False,
+                    "paused": True,
+                    "results": results,
+                    "timeline_group": timeline_group,
+                    "message": (
+                        f"Paused on step {self._next_step_index} due to an error: "
+                        f"{outcome.get('message', 'Unknown feature error')}"
+                    ),
+                }
+
+        return {
+            "ok": True,
+            "done": True,
+            "paused": False,
+            "results": results,
+            "timeline_group": timeline_group,
+            "message": f"Applied all {len(results)} step(s) cleanly.",
+        }
+
+    def _execute_single_step(self, design: Any, step: Dict[str, Any]) -> Dict[str, Any]:
+        action = step["action"]
+        params = step.get("params", {})
+
+        dispatch = {
+            "upsert_parameter": self._action_upsert_parameter,
+            "create_sketch": self._action_create_sketch,
+            "sketch_rectangle_centred": self._action_sketch_rectangle_centred,
+            "sketch_circle": self._action_sketch_circle,
+            "sketch_line_loop": self._action_sketch_line_loop,
+            "add_distance_dimension": self._action_add_distance_dimension,
+            "extrude_profile": self._action_extrude_profile,
+            "fillet_edges": self._action_fillet_edges,
+            "chamfer_edges": self._action_chamfer_edges,
+            "export_stl": self._action_export_stl,
+            "export_step": self._action_export_step,
+            "export_sketch_dxf": self._action_export_sketch_dxf,
+            "read_model_summary": self._action_read_model_summary,
+            "check_interference": self._action_check_interference,
+            "get_physical_properties": self._action_get_physical_properties,
+        }
+        handler = dispatch.get(action)
+        if handler is None:
+            return {"ok": False, "action": action, "message": f"Unsupported action: {action}"}
+        return handler(design, params)
+
+    def _action_upsert_parameter(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        name = str(params["name"])
+        expr = str(params["expression"])
+        comment = str(params.get("comment", "PARMA parameter"))
+        default_unit = getattr(getattr(design, "unitsManager", None), "defaultLengthUnits", "mm")
+        unit = str(params.get("unit") or default_unit)
+
+        existing = design.userParameters.itemByName(name)
+        if existing is not None:
+            existing.expression = expr
+            existing.comment = comment
+            return {
+                "ok": True,
+                "action": "upsert_parameter",
+                "name": name,
+                "expression": expr,
+                "unit": unit,
+                "updated": True,
+                "message": f"Updated User Parameter '{name}' = {expr}.",
+            }
+
+        val_input = self._adsk.core.ValueInput.createByString(expr)
+        design.userParameters.add(name, val_input, unit, comment)
+        return {
+            "ok": True,
+            "action": "upsert_parameter",
+            "name": name,
+            "expression": expr,
+            "unit": unit,
+            "updated": False,
+            "message": f"Created User Parameter '{name}' = {expr} ({unit}).",
+        }
+
+    def _resolve_sketch(self, design: Any, sketch_ref: str) -> Any:
+        if sketch_ref in self._sketches:
+            return self._sketches[sketch_ref]
+        prefixed = f"{self._turn_prefix}_{_clean_label(sketch_ref, 'Sketch')}"
+        if prefixed in self._sketches:
+            return self._sketches[prefixed]
+        root = design.rootComponent
+        if hasattr(root, "sketches"):
+            found = root.sketches.itemByName(sketch_ref) or root.sketches.itemByName(prefixed)
+            if found is not None:
+                return found
+        if sketch_ref and hasattr(design, "findEntityByToken"):
+            by_token = design.findEntityByToken(sketch_ref)
+            if by_token:
+                return by_token[0]
+        raise ValueError(f"Sketch '{sketch_ref}' could not be found.")
+
+    def _action_create_sketch(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        root = design.rootComponent
+        plane_spec = str(params.get("plane", "XY"))
+        plane_entity = None
+
+        if params.get("entity_token") and hasattr(design, "findEntityByToken"):
+            resolved = design.findEntityByToken(str(params["entity_token"]))
+            if resolved:
+                plane_entity = resolved[0]
+
+        if plane_entity is None:
+            upper = plane_spec.upper()
+            if upper == "XZ":
+                plane_entity = root.xZConstructionPlane
+            elif upper == "YZ":
+                plane_entity = root.yZConstructionPlane
+            elif upper == "XY":
+                plane_entity = root.xYConstructionPlane
+            elif hasattr(design, "findEntityByToken"):
+                resolved = design.findEntityByToken(plane_spec)
+                if resolved:
+                    plane_entity = resolved[0]
+            if plane_entity is None:
+                plane_entity = root.xYConstructionPlane
+
+        sketch = root.sketches.add(plane_entity)
+        raw_name = str(params.get("name", "Sketch"))
+        full_name = f"{self._turn_prefix}_{_clean_label(raw_name, 'Sketch')}"
+        sketch.name = full_name
+        self._sketches[raw_name] = sketch
+        self._sketches[full_name] = sketch
+        health = inspect_feature_health(sketch, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "create_sketch",
+            "name": full_name,
+            "health": health,
+            "message": f"Created sketch '{full_name}' on {plane_spec}.",
+        }
+
+    def _action_sketch_rectangle_centred(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        width_expr = str(params["width"])
+        height_expr = str(params["height"])
+        cx = float(params.get("centre_x_mm", 0.0)) / 10.0
+        cy = float(params.get("centre_y_mm", 0.0)) / 10.0
+
+        centre = self._adsk.core.Point3D.create(cx, cy, 0.0)
+        corner = self._adsk.core.Point3D.create(cx + 2.0, cy + 1.5, 0.0)
+        lines = sketch.sketchCurves.sketchLines.addCenterPointRectangle(centre, corner)
+
+        top_line = lines.item(0)
+        side_line = lines.item(1)
+
+        orientations = self._adsk.fusion.DimensionOrientations
+        dim_w = sketch.sketchDimensions.addDistanceDimension(
+            top_line.startSketchPoint,
+            top_line.endSketchPoint,
+            orientations.HorizontalDimensionOrientation,
+            self._adsk.core.Point3D.create(cx, cy + 2.5, 0.0),
+        )
+        dim_w.parameter.expression = width_expr
+
+        dim_h = sketch.sketchDimensions.addDistanceDimension(
+            side_line.startSketchPoint,
+            side_line.endSketchPoint,
+            orientations.VerticalDimensionOrientation,
+            self._adsk.core.Point3D.create(cx + 3.0, cy, 0.0),
+        )
+        dim_h.parameter.expression = height_expr
+
+        return {
+            "ok": True,
+            "action": "sketch_rectangle_centred",
+            "sketch": sketch.name,
+            "width_expression": width_expr,
+            "height_expression": height_expr,
+            "message": f"Added centred rectangle to '{sketch.name}' constrained to {width_expr} x {height_expr}.",
+        }
+
+    def _action_sketch_circle(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        diameter_expr = str(params["diameter"])
+        cx = float(params.get("centre_x_mm", 0.0)) / 10.0
+        cy = float(params.get("centre_y_mm", 0.0)) / 10.0
+
+        centre = self._adsk.core.Point3D.create(cx, cy, 0.0)
+        circle = sketch.sketchCurves.sketchCircles.addByCenterRadius(centre, 1.0)
+        dim_d = sketch.sketchDimensions.addDiameterDimension(
+            circle,
+            self._adsk.core.Point3D.create(cx + 1.5, cy + 1.5, 0.0),
+        )
+        dim_d.parameter.expression = diameter_expr
+
+        return {
+            "ok": True,
+            "action": "sketch_circle",
+            "sketch": sketch.name,
+            "diameter_expression": diameter_expr,
+            "message": f"Added circle to '{sketch.name}' with diameter linked to {diameter_expr}.",
+        }
+
+    def _action_sketch_line_loop(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        points = params["points"]
+        lines_api = sketch.sketchCurves.sketchLines
+
+        pts_3d = [
+            self._adsk.core.Point3D.create(float(pt[0]) / 10.0, float(pt[1]) / 10.0, 0.0)
+            for pt in points
+        ]
+        created_lines = []
+        for idx in range(len(pts_3d)):
+            p_start = pts_3d[idx]
+            p_end = pts_3d[(idx + 1) % len(pts_3d)]
+            created_lines.append(lines_api.addByTwoPoints(p_start, p_end))
+
+        return {
+            "ok": True,
+            "action": "sketch_line_loop",
+            "sketch": sketch.name,
+            "segment_count": len(created_lines),
+            "message": f"Added closed {len(created_lines)}-segment line loop to '{sketch.name}'.",
+        }
+
+    def _action_add_distance_dimension(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        expr = str(params["expression"])
+        orientation_key = str(params.get("orientation", "aligned")).lower()
+
+        orientations = self._adsk.fusion.DimensionOrientations
+        orient_map = {
+            "horizontal": orientations.HorizontalDimensionOrientation,
+            "vertical": orientations.VerticalDimensionOrientation,
+            "aligned": orientations.AlignedDimensionOrientation,
+        }
+        orientation = orient_map.get(orientation_key, orientations.AlignedDimensionOrientation)
+
+        p1 = None
+        p2 = None
+        if params.get("entity_one_token") and params.get("entity_two_token"):
+            e1 = design.findEntityByToken(str(params["entity_one_token"]))
+            e2 = design.findEntityByToken(str(params["entity_two_token"]))
+            if e1 and e2:
+                p1, p2 = e1[0], e2[0]
+        elif hasattr(sketch, "sketchCurves") and sketch.sketchCurves.sketchLines.count > 0:
+            line_idx = int(params.get("line_index", 0))
+            line = sketch.sketchCurves.sketchLines.item(line_idx)
+            p1 = line.startSketchPoint
+            p2 = line.endSketchPoint
+
+        if p1 is None or p2 is None:
+            return {"ok": False, "action": "add_distance_dimension", "message": "Could not resolve two points for distance dimension."}
+
+        dim = sketch.sketchDimensions.addDistanceDimension(
+            p1,
+            p2,
+            orientation,
+            self._adsk.core.Point3D.create(1.0, 1.0, 0.0),
+        )
+        dim.parameter.expression = expr
+        return {
+            "ok": True,
+            "action": "add_distance_dimension",
+            "sketch": sketch.name,
+            "expression": expr,
+            "message": f"Added distance dimension linked to '{expr}' on '{sketch.name}'.",
+        }
+
+    def _action_extrude_profile(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        root = design.rootComponent
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        profile_index = int(params.get("profile_index", 0))
+        if getattr(sketch.profiles, "count", 0) <= profile_index:
+            return {"ok": False, "action": "extrude_profile", "message": f"Profile index {profile_index} not found on '{sketch.name}'."}
+
+        profile = sketch.profiles.item(profile_index)
+        op_name = str(params.get("operation", "new_body")).lower()
+        ops = self._adsk.fusion.FeatureOperations
+        op_map = {
+            "new_body": ops.NewBodyFeatureOperation,
+            "join": ops.JoinFeatureOperation,
+            "cut": ops.CutFeatureOperation,
+            "intersect": ops.IntersectFeatureOperation,
+        }
+        operation = op_map.get(op_name, ops.NewBodyFeatureOperation)
+
+        distance_expr = str(params["distance"])
+        symmetric = bool(params.get("symmetric", False))
+        extrudes = root.features.extrudeFeatures
+        ext_input = extrudes.createInput(profile, operation)
+        ext_input.setDistanceExtent(symmetric, self._adsk.core.ValueInput.createByString(distance_expr))
+
+        ext = extrudes.add(ext_input)
+        raw_name = str(params.get("name", "Extrude"))
+        ext.name = f"{self._turn_prefix}_{_clean_label(raw_name, 'Extrude')}"
+
+        # Explicitly cast extentOne and assign the live parameter expression so
+        # Fusion keeps the parametric link instead of baking an evaluated number.
+        ext_def = self._adsk.fusion.DistanceExtentDefinition.cast(ext.extentOne)
+        if ext_def is not None:
+            ext_def.distance.expression = distance_expr
+
+        self._last_feature = ext
+        health = inspect_feature_health(ext, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "extrude_profile",
+            "name": ext.name,
+            "distance_expression": distance_expr,
+            "health": health,
+            "message": (
+                f"Created extrude '{ext.name}' linked to {distance_expr}."
+                if not health["error"]
+                else f"Extrude '{ext.name}' reported an error: {health['message']}"
+            ),
+        }
+
+    def _collect_edges(self, design: Any, params: Dict[str, Any]) -> Any:
+        edges = self._adsk.core.ObjectCollection.create()
+        tokens = params.get("edge_tokens") or []
+        if tokens and hasattr(design, "findEntityByToken"):
+            for token in tokens:
+                found = design.findEntityByToken(str(token))
+                if found:
+                    edges.add(found[0])
+        elif self._last_feature is not None and hasattr(self._last_feature, "bodies"):
+            for b_idx in range(self._last_feature.bodies.count):
+                body = self._last_feature.bodies.item(b_idx)
+                for e_idx in range(body.edges.count):
+                    edges.add(body.edges.item(e_idx))
+        return edges
+
+    def _action_fillet_edges(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        root = design.rootComponent
+        edges = self._collect_edges(design, params)
+        if getattr(edges, "count", 0) == 0:
+            return {"ok": False, "action": "fillet_edges", "message": "No edges were found to fillet. Select edges or pass edge_tokens."}
+
+        radius_expr = str(params["radius"])
+        fillets = root.features.filletFeatures
+        fillet_input = fillets.createInput()
+        fillet_input.addConstantRadiusEdgeSet(
+            edges,
+            self._adsk.core.ValueInput.createByString(radius_expr),
+            True,
+        )
+        fillet = fillets.add(fillet_input)
+        fillet.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Fillet')), 'Fillet')}"
+        self._last_feature = fillet
+        health = inspect_feature_health(fillet, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "fillet_edges",
+            "name": fillet.name,
+            "radius_expression": radius_expr,
+            "health": health,
+            "message": f"Created fillet '{fillet.name}' with radius {radius_expr}.",
+        }
+
+    def _action_chamfer_edges(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        root = design.rootComponent
+        edges = self._collect_edges(design, params)
+        if getattr(edges, "count", 0) == 0:
+            return {"ok": False, "action": "chamfer_edges", "message": "No edges were found to chamfer. Select edges or pass edge_tokens."}
+
+        dist_expr = str(params["distance"])
+        chamfers = root.features.chamferFeatures
+        chamfer_input = chamfers.createInput2()
+        chamfer_input.chamferEdgeSets.addEqualDistanceChamferEdgeSet(
+            edges,
+            self._adsk.core.ValueInput.createByString(dist_expr),
+            True,
+        )
+        chamfer = chamfers.add(chamfer_input)
+        chamfer.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Chamfer')), 'Chamfer')}"
+        self._last_feature = chamfer
+        health = inspect_feature_health(chamfer, self._adsk)
+        return {
+            "ok": not health["error"],
+            "action": "chamfer_edges",
+            "name": chamfer.name,
+            "distance_expression": dist_expr,
+            "health": health,
+            "message": f"Created chamfer '{chamfer.name}' with distance {dist_expr}.",
+        }
+
+    def _action_export_stl(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        return export_stl(design, str(params["output_path"]))
+
+    def _action_export_step(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        return export_step(design, str(params["output_path"]))
+
+    def _action_export_sketch_dxf(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        return export_sketch_dxf(design, sketch, str(params["output_path"]))
+
+    def _action_read_model_summary(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        summary = read_model_summary(design)
+        return {"ok": True, "action": "read_model_summary", "data": summary, "message": "Read model summary."}
+
+    def _action_check_interference(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        return check_interference(design, params.get("entity_tokens"))
+
+    def _action_get_physical_properties(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        return get_physical_properties(design, params.get("entity_tokens"))

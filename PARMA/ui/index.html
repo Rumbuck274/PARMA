@@ -1,0 +1,1009 @@
+<!DOCTYPE html>
+<html lang="en-AU">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PARMA Assistant</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #16181d;
+      --panel: #1f232b;
+      --panel-alt: #272c36;
+      --border: #343b48;
+      --text: #e8ecf2;
+      --muted: #9aa4b5;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --success: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --radius: 8px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    header.topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .brand {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .brand strong {
+      font-size: 14px;
+      letter-spacing: 0.04em;
+    }
+
+    .brand span {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .topbar-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    select, input, textarea, button {
+      font-family: inherit;
+      font-size: 12px;
+      color: var(--text);
+    }
+
+    select, input[type="text"], input[type="password"], input[type="number"], textarea {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+    }
+
+    select:focus, input:focus, textarea:focus, button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    button {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    button.danger {
+      border-color: var(--danger);
+      color: #fecaca;
+    }
+
+    .toolbar-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 8px 12px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .toolbar-row button {
+      padding: 4px 8px;
+      font-size: 11px;
+    }
+
+    .main-scroll {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .transcript {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .msg {
+      padding: 9px 11px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .msg.user {
+      background: #1c2840;
+      border-color: #2f456e;
+      align-self: flex-end;
+      max-width: 92%;
+    }
+
+    .msg.assistant {
+      background: var(--panel);
+      align-self: flex-start;
+      max-width: 96%;
+    }
+
+    .msg.system {
+      background: var(--panel-alt);
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .msg.warning {
+      background: #332712;
+      border-color: var(--warn);
+      color: #fde68a;
+    }
+
+    .msg.error {
+      background: #36181c;
+      border-color: var(--danger);
+      color: #fecaca;
+    }
+
+    .plan-card {
+      background: var(--panel);
+      border: 1px solid var(--accent);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .plan-card[hidden] {
+      display: none;
+    }
+
+    .plan-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .plan-header h2 {
+      margin: 0;
+      font-size: 14px;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table.param-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    table.param-table th,
+    table.param-table td {
+      border: 1px solid var(--border);
+      padding: 4px 6px;
+      text-align: left;
+    }
+
+    table.param-table th {
+      background: var(--panel-alt);
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    table.param-table input {
+      width: 100%;
+      padding: 3px 5px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    ol.step-list {
+      margin: 0;
+      padding-left: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    ol.step-list li {
+      padding: 4px 6px;
+      border-radius: 4px;
+      background: var(--panel-alt);
+    }
+
+    ol.step-list li.done {
+      border-left: 3px solid var(--success);
+      opacity: 0.8;
+    }
+
+    ol.step-list li.error {
+      border-left: 3px solid var(--danger);
+    }
+
+    .plan-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    footer.composer {
+      padding: 10px 12px;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .toggles {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .toggles label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+    }
+
+    .context-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .composer-row {
+      display: flex;
+      gap: 6px;
+    }
+
+    .composer-row textarea {
+      flex: 1;
+      min-height: 54px;
+      max-height: 120px;
+      resize: vertical;
+    }
+
+    dialog {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      width: min(92vw, 420px);
+      max-height: 85vh;
+      overflow-y: auto;
+    }
+
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.65);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+
+    dialog h1 {
+      margin: 0 0 10px 0;
+      font-size: 15px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 10px;
+    }
+
+    .field label {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .hint {
+      font-size: 11px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <strong>PARMA <span id="versionLabel">v0.1.0</span></strong>
+        <span>Parametric AI Review and Modelling Assistant</span>
+      </div>
+      <div class="topbar-controls">
+        <select id="providerSelect" aria-label="AI Provider"></select>
+        <button type="button" id="openSettingsBtn" title="Local API Keys and Provider Settings">Settings</button>
+      </div>
+    </header>
+
+    <div class="toolbar-row" aria-label="Quick CAD Tools">
+      <button type="button" id="undoBtn" title="Trigger native Fusion Undo">Undo</button>
+      <button type="button" id="redoBtn" title="Trigger native Fusion Redo">Redo</button>
+      <button type="button" id="presetsBtn">Tolerance Presets</button>
+      <button type="button" id="interferenceBtn">Check Interference</button>
+      <button type="button" id="massVolBtn">Mass &amp; Volume</button>
+      <button type="button" id="noteBtn">Save Design Note</button>
+      <button type="button" id="exportStlBtn">Export STL</button>
+      <button type="button" id="exportStepBtn">Export STEP</button>
+      <button type="button" id="exportDxfBtn">Export DXF</button>
+      <button type="button" id="saveScriptBtn">Save Standalone Script</button>
+      <button type="button" id="updatesBtn">Check for Updates</button>
+    </div>
+
+    <main class="main-scroll">
+      <section id="transcript" class="transcript" aria-live="polite"></section>
+
+      <section id="planCard" class="plan-card" hidden aria-label="Proposed Parametric Plan">
+        <div class="plan-header">
+          <h2 id="planTitle">Proposed Plan</h2>
+          <span id="planProgress" class="badge">Ready</span>
+        </div>
+        <div id="planSummary" class="hint"></div>
+
+        <div>
+          <strong style="font-size:12px;">User Parameters (editable before applying)</strong>
+          <div class="table-wrap" style="margin-top:4px;">
+            <table class="param-table">
+              <thead>
+                <tr>
+                  <th scope="col">Name</th>
+                  <th scope="col">Expression</th>
+                  <th scope="col">Unit</th>
+                  <th scope="col">Comment</th>
+                </tr>
+              </thead>
+              <tbody id="paramTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div>
+          <strong style="font-size:12px;">Ordered Parametric Steps</strong>
+          <ol id="stepList" class="step-list" style="margin-top:4px;"></ol>
+        </div>
+
+        <div class="plan-actions">
+          <button type="button" id="previewBtn">Preview Ghost</button>
+          <button type="button" id="nextStepBtn">Run Next Step</button>
+          <button type="button" id="applyAllBtn" class="primary">Apply All</button>
+          <button type="button" id="cancelPlanBtn" class="danger">Cancel</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="composer">
+      <div class="toggles">
+        <button type="button" id="sendSelectionBtn">Send Selection</button>
+        <label>
+          <input type="checkbox" id="reviewOnlyToggle" />
+          Review Only
+        </label>
+        <label>
+          <input type="checkbox" id="includeSummaryToggle" />
+          Include Model Summary
+        </label>
+        <label>
+          <input type="checkbox" id="attachScreenshotToggle" />
+          Attach Screenshot
+        </label>
+      </div>
+
+      <div class="context-meta">
+        <span id="selectionBadge">Selection: none</span>
+        <span id="contextSizeReadout">Est. context: 0 chars (~0 tokens)</span>
+      </div>
+
+      <div class="composer-row">
+        <textarea id="promptInput" placeholder="Describe a metric part to model, or ask PARMA to review your timeline (e.g. 'Create a 60 mm x 40 mm bracket with a centred M5 clearance hole')..."></textarea>
+        <button type="button" id="sendBtn" class="primary">Send</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Settings Modal Dialog -->
+  <dialog id="settingsDialog" closedby="any" aria-labelledby="settingsTitle">
+    <h1 id="settingsTitle">PARMA Local Settings</h1>
+    <p class="hint">
+      API keys are saved strictly on your PC in <code>~/.parma/config.json</code>.
+      They are never written to Fusion documents, chat transcripts, or git repositories.
+    </p>
+    <form id="settingsForm" method="dialog">
+      <div class="field">
+        <label for="repoSlugInput">GitHub Repository Slug (owner/repo for manual updates)</label>
+        <input id="repoSlugInput" type="text" placeholder="Rumbuck274/PARMA" autofocus />
+      </div>
+      <div id="providerFieldsContainer"></div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel">Cancel</button>
+        <button type="button" id="saveSettingsBtn" class="primary">Save Locally</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Design Note Modal Dialog -->
+  <dialog id="noteDialog" closedby="any" aria-labelledby="noteTitle">
+    <h1 id="noteTitle">Save Non-Sensitive Design Note</h1>
+    <p class="hint">
+      Stored on the active Fusion document via <code>attributes.add</code>.
+      Secret-like keys or API tokens are automatically blocked.
+    </p>
+    <form id="noteForm" method="dialog">
+      <div class="field">
+        <label for="noteNameInput">Note Name</label>
+        <input id="noteNameInput" type="text" placeholder="mounting_spec" autofocus />
+      </div>
+      <div class="field">
+        <label for="noteTextInput">Note Content</label>
+        <textarea id="noteTextInput" rows="4" placeholder="e.g. Use ISO 273 medium M5 clearance (5.5 mm) on mounting flanges."></textarea>
+      </div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel">Cancel</button>
+        <button type="button" id="saveNoteConfirmBtn" class="primary">Save Note</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const state = {
+        config: {},
+        providers: [],
+        presets: [],
+        stagedPlan: null,
+        completedStepCount: 0,
+        selection: [],
+        pendingUpdate: null,
+      };
+
+      const el = {
+        versionLabel: document.getElementById("versionLabel"),
+        providerSelect: document.getElementById("providerSelect"),
+        transcript: document.getElementById("transcript"),
+        planCard: document.getElementById("planCard"),
+        planTitle: document.getElementById("planTitle"),
+        planProgress: document.getElementById("planProgress"),
+        planSummary: document.getElementById("planSummary"),
+        paramTableBody: document.getElementById("paramTableBody"),
+        stepList: document.getElementById("stepList"),
+        promptInput: document.getElementById("promptInput"),
+        sendBtn: document.getElementById("sendBtn"),
+        reviewOnlyToggle: document.getElementById("reviewOnlyToggle"),
+        includeSummaryToggle: document.getElementById("includeSummaryToggle"),
+        attachScreenshotToggle: document.getElementById("attachScreenshotToggle"),
+        selectionBadge: document.getElementById("selectionBadge"),
+        contextSizeReadout: document.getElementById("contextSizeReadout"),
+        settingsDialog: document.getElementById("settingsDialog"),
+        repoSlugInput: document.getElementById("repoSlugInput"),
+        providerFieldsContainer: document.getElementById("providerFieldsContainer"),
+        noteDialog: document.getElementById("noteDialog"),
+        noteNameInput: document.getElementById("noteNameInput"),
+        noteTextInput: document.getElementById("noteTextInput"),
+      };
+
+      // Light-dismiss fallback for browsers without native dialog closedby support.
+      if (!("closedBy" in HTMLDialogElement.prototype)) {
+        const outside = (e, dialog) => {
+          const r = dialog.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+          let pressedOutside = false;
+          dialog.addEventListener("pointerdown", (e) => { pressedOutside = outside(e, dialog); });
+          dialog.addEventListener("pointerup", (e) => {
+            if (pressedOutside && outside(e, dialog)) dialog.close();
+          });
+        }
+      }
+
+      function sendToFusion(action, payload) {
+        const jsonStr = JSON.stringify(payload || {});
+        if (window.adsk && typeof window.adsk.fusionSendData === "function") {
+          return window.adsk.fusionSendData(action, jsonStr).then((raw) => {
+            try { return JSON.parse(raw || "{}"); } catch (_) { return { ok: false, raw: raw }; }
+          });
+        }
+        return Promise.resolve({ ok: false, error: "Fusion host bridge is not active in standalone browser preview." });
+      }
+
+      function addMessage(role, text) {
+        const div = document.createElement("div");
+        div.className = "msg " + role;
+        div.textContent = text;
+        el.transcript.appendChild(div);
+        div.scrollIntoView({ behavior: "smooth", block: "end" });
+      }
+
+      function getActiveProviderObj() {
+        const pid = el.providerSelect.value;
+        return state.providers.find((p) => p.id === pid) || null;
+      }
+
+      function updateVisionToggleState() {
+        const provider = getActiveProviderObj();
+        const canVision = Boolean(provider && provider.supports_vision);
+        el.attachScreenshotToggle.disabled = !canVision;
+        if (!canVision) {
+          el.attachScreenshotToggle.checked = false;
+        }
+      }
+
+      function renderProviders() {
+        el.providerSelect.innerHTML = "";
+        for (const p of state.providers) {
+          const opt = document.createElement("option");
+          opt.value = p.id;
+          opt.textContent = p.name;
+          el.providerSelect.appendChild(opt);
+        }
+        if (state.config.active_provider) {
+          el.providerSelect.value = state.config.active_provider;
+        }
+        updateVisionToggleState();
+      }
+
+      function renderProviderSettingsFields() {
+        const provider = getActiveProviderObj();
+        el.providerFieldsContainer.innerHTML = "";
+        if (!provider) return;
+
+        const saved = (state.config.providers && state.config.providers[provider.id]) || {};
+        for (const field of provider.config_schema || []) {
+          const wrap = document.createElement("div");
+          wrap.className = "field";
+          const label = document.createElement("label");
+          const inputId = "cfg_" + provider.id + "_" + field.key;
+          label.setAttribute("for", inputId);
+          label.textContent = field.label || field.key;
+
+          const input = document.createElement("input");
+          input.id = inputId;
+          input.dataset.fieldKey = field.key;
+          input.type = field.secret ? "password" : (field.type === "number" ? "number" : "text");
+          input.autocomplete = "off";
+          if (field.secret) {
+            input.placeholder = saved[field.key] ? "Saved (" + saved[field.key] + ")" : "Enter local key";
+            input.value = "";
+          } else {
+            input.value = saved[field.key] !== undefined ? String(saved[field.key]) : String(field.default || "");
+          }
+
+          wrap.appendChild(label);
+          wrap.appendChild(input);
+          el.providerFieldsContainer.appendChild(wrap);
+        }
+      }
+
+      function collectEditedParameters() {
+        const rows = el.paramTableBody.querySelectorAll("tr");
+        const params = [];
+        rows.forEach((tr) => {
+          params.push({
+            name: tr.querySelector('[data-col="name"]').value.trim(),
+            expression: tr.querySelector('[data-col="expression"]').value.trim(),
+            unit: tr.querySelector('[data-col="unit"]').value.trim(),
+            comment: tr.querySelector('[data-col="comment"]').value.trim(),
+          });
+        });
+        return params;
+      }
+
+      function renderPlanCard() {
+        const plan = state.stagedPlan;
+        if (!plan) {
+          el.planCard.hidden = true;
+          return;
+        }
+
+        el.planCard.hidden = false;
+        el.planTitle.textContent = plan.title || "Proposed Plan";
+        el.planSummary.textContent = plan.summary || "";
+        const total = (plan.steps || []).length;
+        el.planProgress.textContent = state.completedStepCount + " / " + total + " steps";
+
+        el.paramTableBody.innerHTML = "";
+        const params = plan.parameters || [];
+        if (params.length === 0) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 4;
+          td.className = "hint";
+          td.textContent = "No new User Parameters in this plan.";
+          tr.appendChild(td);
+          el.paramTableBody.appendChild(tr);
+        } else {
+          params.forEach((p) => {
+            const tr = document.createElement("tr");
+            ["name", "expression", "unit", "comment"].forEach((col) => {
+              const td = document.createElement("td");
+              const inp = document.createElement("input");
+              inp.type = "text";
+              inp.dataset.col = col;
+              inp.value = p[col] || "";
+              inp.addEventListener("change", () => {
+                sendToFusion("update_plan_parameters", {
+                  parameters: collectEditedParameters(),
+                  review_only: el.reviewOnlyToggle.checked,
+                }).then((res) => {
+                  if (!res.ok) addMessage("error", "Parameter edit rejected: " + (res.error || "Invalid value"));
+                });
+              });
+              td.appendChild(inp);
+              tr.appendChild(td);
+            });
+            el.paramTableBody.appendChild(tr);
+          });
+        }
+
+        el.stepList.innerHTML = "";
+        (plan.steps || []).forEach((step, idx) => {
+          const li = document.createElement("li");
+          li.textContent = step.label + " (" + step.action + ")";
+          if (idx < state.completedStepCount) {
+            li.classList.add("done");
+          }
+          el.stepList.appendChild(li);
+        });
+      }
+
+      function refreshContextEstimate() {
+        sendToFusion("estimate_context", {
+          prompt: el.promptInput.value,
+          include_summary: el.includeSummaryToggle.checked,
+        }).then((res) => {
+          if (res.ok && res.estimate) {
+            el.contextSizeReadout.textContent =
+              "Est. context: " + res.estimate.chars + " chars (~" + res.estimate.approx_tokens + " tokens)";
+          }
+        });
+      }
+
+      function renderHealthOutcome(stepResult) {
+        if (!stepResult) return;
+        const h = stepResult.health;
+        if (h && h.error) {
+          addMessage("error", "Feature error (" + (h.feature_name || stepResult.action) + "): " + (h.message || stepResult.message));
+        } else if (h && h.warning) {
+          addMessage("warning", "Feature warning (" + (h.feature_name || stepResult.action) + "): " + (h.message || stepResult.message));
+        } else {
+          addMessage("system", stepResult.message || ("Completed " + stepResult.action));
+        }
+      }
+
+      // Main-thread events pushed from Fusion via palette.sendInfoToHTML
+      window.fusionJavaScriptHandler = {
+        handle: function (action, rawData) {
+          let data = {};
+          try { data = JSON.parse(rawData || "{}"); } catch (_) {}
+
+          if (action === "ai_reply") {
+            el.sendBtn.disabled = false;
+            if (data.reply) addMessage("assistant", data.reply);
+            if (data.validation_errors && data.validation_errors.length > 0) {
+              addMessage("error", "Plan validation blocked execution:\n- " + data.validation_errors.join("\n- "));
+            }
+            if (data.plan) {
+              state.stagedPlan = data.plan;
+              state.completedStepCount = 0;
+              renderPlanCard();
+            }
+          } else if (action === "update_status") {
+            addMessage(data.ok ? "system" : "warning", data.message || "Update check finished.");
+            if (data.update_available && data.asset) {
+              state.pendingUpdate = data;
+              if (window.confirm(data.message + "\n\nDownload and install verified release now? Your ~/.parma/ settings will not be touched.")) {
+                sendToFusion("install_update", { confirmed: true }).then((ack) => {
+                  addMessage("system", ack.message || ack.error || "Installing update...");
+                });
+              }
+            }
+          } else if (action === "error") {
+            el.sendBtn.disabled = false;
+            addMessage("error", data.message || "An unexpected error occurred.");
+          }
+          return "ok";
+        },
+      };
+
+      // Wire UI events
+      el.providerSelect.addEventListener("change", () => {
+        updateVisionToggleState();
+        sendToFusion("save_settings", { active_provider: el.providerSelect.value });
+      });
+
+      document.getElementById("openSettingsBtn").addEventListener("click", () => {
+        el.repoSlugInput.value = state.config.repo_slug || "Rumbuck274/PARMA";
+        renderProviderSettingsFields();
+        el.settingsDialog.showModal();
+      });
+
+      document.getElementById("saveSettingsBtn").addEventListener("click", () => {
+        const provider = getActiveProviderObj();
+        const updates = {
+          active_provider: el.providerSelect.value,
+          repo_slug: el.repoSlugInput.value.trim(),
+          providers: {},
+        };
+        if (provider) {
+          const pcfg = {};
+          el.providerFieldsContainer.querySelectorAll("input").forEach((inp) => {
+            pcfg[inp.dataset.fieldKey] = inp.type === "number" ? Number(inp.value) : inp.value;
+          });
+          updates.providers[provider.id] = pcfg;
+        }
+        sendToFusion("save_settings", updates).then((res) => {
+          if (res.ok) {
+            state.config = res.config || state.config;
+            addMessage("system", "Saved local settings to ~/.parma/config.json.");
+            el.settingsDialog.close();
+          } else {
+            addMessage("error", res.error || "Could not save settings.");
+          }
+        });
+      });
+
+      document.getElementById("sendSelectionBtn").addEventListener("click", () => {
+        sendToFusion("send_selection", {}).then((res) => {
+          if (res.ok) {
+            state.selection = res.selection || [];
+            el.selectionBadge.textContent = "Selection: " + state.selection.length + " item(s)";
+            addMessage("system", res.message || "Selection captured.");
+            refreshContextEstimate();
+          }
+        });
+      });
+
+      el.includeSummaryToggle.addEventListener("change", refreshContextEstimate);
+      el.promptInput.addEventListener("input", () => {
+        const chars = el.promptInput.value.length;
+        el.contextSizeReadout.textContent = "Est. prompt: " + chars + " chars (~" + Math.ceil(chars / 4) + " tokens)";
+      });
+
+      el.sendBtn.addEventListener("click", () => {
+        const prompt = el.promptInput.value.trim();
+        if (!prompt) return;
+        addMessage("user", prompt);
+        el.promptInput.value = "";
+        el.sendBtn.disabled = true;
+
+        sendToFusion("send_chat", {
+          prompt: prompt,
+          provider_id: el.providerSelect.value,
+          review_only: el.reviewOnlyToggle.checked,
+          include_summary: el.includeSummaryToggle.checked,
+          attach_screenshot: el.attachScreenshotToggle.checked,
+        }).then((ack) => {
+          if (!ack.ok) {
+            el.sendBtn.disabled = false;
+            addMessage("error", ack.error || "Failed to send message.");
+          }
+        });
+      });
+
+      document.getElementById("previewBtn").addEventListener("click", () => {
+        sendToFusion("preview_ghost", {}).then((res) => {
+          addMessage(res.ok ? "system" : "warning", res.message || res.error || "Preview updated.");
+        });
+      });
+
+      document.getElementById("nextStepBtn").addEventListener("click", () => {
+        sendToFusion("run_next_step", { review_only: el.reviewOnlyToggle.checked }).then((res) => {
+          if (res.step_result) renderHealthOutcome(res.step_result);
+          else addMessage(res.ok ? "system" : "error", res.message || res.error || "Step finished.");
+          if (typeof res.next_step_index === "number") state.completedStepCount = res.next_step_index;
+          if (res.timeline_group) addMessage("system", "Grouped timeline features as " + res.timeline_group + ".");
+          renderPlanCard();
+        });
+      });
+
+      document.getElementById("applyAllBtn").addEventListener("click", () => {
+        sendToFusion("apply_all", { review_only: el.reviewOnlyToggle.checked }).then((res) => {
+          (res.results || []).forEach(renderHealthOutcome);
+          addMessage(res.ok ? "system" : "error", res.message || res.error || "Apply All finished.");
+          if (res.timeline_group) addMessage("system", "Grouped timeline features as " + res.timeline_group + ".");
+          if (res.done && res.ok) {
+            state.completedStepCount = (state.stagedPlan && state.stagedPlan.steps ? state.stagedPlan.steps.length : 0);
+          }
+          renderPlanCard();
+        });
+      });
+
+      document.getElementById("cancelPlanBtn").addEventListener("click", () => {
+        sendToFusion("cancel_plan", {}).then((res) => {
+          state.stagedPlan = null;
+          state.completedStepCount = 0;
+          renderPlanCard();
+          addMessage("system", res.message || "Cancelled plan.");
+        });
+      });
+
+      document.getElementById("undoBtn").addEventListener("click", () => {
+        sendToFusion("undo", {}).then((res) => addMessage("system", res.message || "Undo issued."));
+      });
+
+      document.getElementById("redoBtn").addEventListener("click", () => {
+        sendToFusion("redo", {}).then((res) => addMessage("system", res.message || "Redo issued."));
+      });
+
+      document.getElementById("presetsBtn").addEventListener("click", () => {
+        sendToFusion("get_presets", {}).then((res) => {
+          if (res.ok && res.presets) {
+            const lines = res.presets.map((p) => "- " + p.name + " = " + p.expression + " (" + p.comment + ")");
+            addMessage("system", "Metric Clearance Presets (~/.parma/presets.json):\n" + lines.join("\n"));
+          }
+        });
+      });
+
+      document.getElementById("interferenceBtn").addEventListener("click", () => {
+        sendToFusion("check_interference", {}).then((res) => {
+          let msg = res.message || res.error || "Interference check finished.";
+          if (res.interferences && res.interferences.length > 0) {
+            msg += "\n" + res.interferences.map((i) => "- " + i.entity_one + " vs " + i.entity_two + ": " + i.volume_mm3 + " mm^3").join("\n");
+          }
+          addMessage(res.interferences && res.interferences.length > 0 ? "warning" : "system", msg);
+        });
+      });
+
+      document.getElementById("massVolBtn").addEventListener("click", () => {
+        sendToFusion("mass_volume", {}).then((res) => {
+          if (!res.ok) {
+            addMessage("error", res.message || "Could not read physical properties.");
+            return;
+          }
+          const lines = (res.items || []).map(
+            (item) => "- " + item.name + ": " + item.mass_kg + " kg, " + item.volume_cm3 + " cm^3 (" + item.volume_mm3 + " mm^3)"
+          );
+          addMessage("system", "Physical Properties (Metric):\n" + (lines.join("\n") || "No solid bodies found."));
+        });
+      });
+
+      document.getElementById("noteBtn").addEventListener("click", () => {
+        el.noteNameInput.value = "";
+        el.noteTextInput.value = "";
+        el.noteDialog.showModal();
+      });
+
+      document.getElementById("saveNoteConfirmBtn").addEventListener("click", () => {
+        sendToFusion("save_design_note", {
+          name: el.noteNameInput.value.trim() || "design_note",
+          text: el.noteTextInput.value.trim(),
+        }).then((res) => {
+          if (res.ok) {
+            addMessage("system", res.message || "Saved design note.");
+            el.noteDialog.close();
+          } else {
+            addMessage("error", res.error || "Failed to save design note.");
+          }
+        });
+      });
+
+      document.getElementById("exportStlBtn").addEventListener("click", () => {
+        sendToFusion("export_file", { format: "stl" }).then((res) => addMessage(res.ok ? "system" : "error", res.message || res.error));
+      });
+      document.getElementById("exportStepBtn").addEventListener("click", () => {
+        sendToFusion("export_file", { format: "step" }).then((res) => addMessage(res.ok ? "system" : "error", res.message || res.error));
+      });
+      document.getElementById("exportDxfBtn").addEventListener("click", () => {
+        sendToFusion("export_file", { format: "dxf" }).then((res) => addMessage(res.ok ? "system" : "warning", res.message || res.error));
+      });
+
+      document.getElementById("saveScriptBtn").addEventListener("click", () => {
+        sendToFusion("save_standalone_script", {}).then((res) => addMessage(res.ok ? "system" : "error", res.message || res.error));
+      });
+
+      document.getElementById("updatesBtn").addEventListener("click", () => {
+        sendToFusion("check_updates", { force: false }).then((res) => addMessage("system", res.message || "Checking for updates..."));
+      });
+
+      // Boot state from Fusion host
+      sendToFusion("init", {}).then((res) => {
+        if (res.ok && res.state) {
+          el.versionLabel.textContent = "v" + (res.state.version || "0.1.0");
+          state.config = res.state.config || {};
+          state.providers = res.state.providers || [];
+          state.presets = res.state.presets || [];
+          state.stagedPlan = res.state.staged_plan || null;
+          renderProviders();
+          renderPlanCard();
+          addMessage("system", "PARMA ready. All API keys stay strictly local in ~/.parma/config.json.");
+          if (res.state.provider_warnings && res.state.provider_warnings.length > 0) {
+            addMessage("warning", "Provider warnings:\n" + res.state.provider_warnings.join("\n"));
+          }
+        } else {
+          addMessage("system", "PARMA UI loaded. Open inside Autodesk Fusion to connect to your active design.");
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

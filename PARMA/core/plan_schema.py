@@ -1,0 +1,342 @@
+"""Strict JSON plan validator, action allowlist, and safe expression checks.
+
+PARMA never calls exec() or eval() on AI output. Every AI proposal must conform
+to this structured plan schema and only reference allowlisted CAD actions.
+"""
+
+from __future__ import annotations
+
+import json
+import keyword
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+MUTATING_ACTIONS = frozenset(
+    {
+        "upsert_parameter",
+        "create_sketch",
+        "sketch_rectangle_centred",
+        "sketch_circle",
+        "sketch_line_loop",
+        "add_distance_dimension",
+        "extrude_profile",
+        "fillet_edges",
+        "chamfer_edges",
+    }
+)
+
+NON_MUTATING_ACTIONS = frozenset(
+    {
+        "export_stl",
+        "export_step",
+        "export_sketch_dxf",
+        "read_model_summary",
+        "check_interference",
+        "get_physical_properties",
+    }
+)
+
+ALLOWED_ACTIONS = MUTATING_ACTIONS | NON_MUTATING_ACTIONS
+
+ALLOWED_UNITS = frozenset(
+    {"", "mm", "cm", "m", "deg", "rad", "kg", "g", "kW", "W", "in", "ul"}
+)
+
+VALID_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+# Safe Fusion parameter expression characters: numbers, identifiers, spaces,
+# arithmetic operators, parentheses, decimal points, and commas for min/max.
+SAFE_EXPRESSION_CHARS_RE = re.compile(r"^[A-Za-z0-9_+\-*/^().,\s]+$")
+
+FORBIDDEN_EXPRESSION_TOKENS = (
+    "__",
+    "import",
+    "exec",
+    "eval",
+    "lambda",
+    "open",
+    "compile",
+    "globals",
+    "locals",
+    "getattr",
+    "setattr",
+    "delattr",
+    "os.",
+    "sys.",
+)
+
+REQUIRED_STEP_PARAMS: Dict[str, Tuple[str, ...]] = {
+    "upsert_parameter": ("name", "expression", "comment"),
+    "create_sketch": ("name", "plane"),
+    "sketch_rectangle_centred": ("sketch", "width", "height"),
+    "sketch_circle": ("sketch", "diameter"),
+    "sketch_line_loop": ("sketch", "points"),
+    "add_distance_dimension": ("sketch", "expression"),
+    "extrude_profile": ("sketch", "distance"),
+    "fillet_edges": ("radius",),
+    "chamfer_edges": ("distance",),
+    "export_stl": ("output_path",),
+    "export_step": ("output_path",),
+    "export_sketch_dxf": ("sketch", "output_path"),
+    "read_model_summary": (),
+    "check_interference": (),
+    "get_physical_properties": (),
+}
+
+
+class PlanValidationError(ValueError):
+    """Raised when an AI-generated plan fails schema or safety validation."""
+
+    def __init__(self, errors: List[str]) -> None:
+        self.errors = errors
+        super().__init__("; ".join(errors))
+
+
+def is_safe_identifier(name: str) -> bool:
+    """Return True if name is a safe Fusion parameter or feature identifier."""
+    if not isinstance(name, str) or not name:
+        return False
+    if not VALID_NAME_RE.match(name):
+        return False
+    if keyword.iskeyword(name) or name.startswith("__"):
+        return False
+    return True
+
+
+def is_safe_expression(expression: Any) -> bool:
+    """Validate that a Fusion parameter expression contains no code injection."""
+    if isinstance(expression, (int, float)):
+        return True
+    if not isinstance(expression, str):
+        return False
+    cleaned = expression.strip()
+    if not cleaned or len(cleaned) > 160:
+        return False
+    if not SAFE_EXPRESSION_CHARS_RE.match(cleaned):
+        return False
+    lowered = cleaned.lower()
+    for token in FORBIDDEN_EXPRESSION_TOKENS:
+        if token in lowered:
+            return False
+    # Verify balanced parentheses.
+    depth = 0
+    for ch in cleaned:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def validate_parameter(param: Any, index: int) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Validate a single User Parameter definition."""
+    errors: List[str] = []
+    if not isinstance(param, dict):
+        return None, [f"Parameter #{index + 1} must be a JSON object."]
+
+    name = str(param.get("name", "")).strip()
+    expression = str(param.get("expression", "")).strip()
+    unit = str(param.get("unit", "mm")).strip()
+    comment = str(param.get("comment", "")).strip()
+
+    if not is_safe_identifier(name):
+        errors.append(f"Parameter #{index + 1} has an invalid name: '{name}'.")
+    if not is_safe_expression(expression):
+        errors.append(f"Parameter '{name or index + 1}' has an unsafe or empty expression: '{expression}'.")
+    if unit not in ALLOWED_UNITS:
+        errors.append(f"Parameter '{name or index + 1}' has an unsupported unit: '{unit}'.")
+    if not comment:
+        errors.append(f"Parameter '{name or index + 1}' must include a plain-English comment.")
+
+    if errors:
+        return None, errors
+
+    return {
+        "name": name,
+        "expression": expression,
+        "unit": unit,
+        "comment": comment,
+    }, []
+
+
+def validate_step(step: Any, index: int, review_only: bool = False) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Validate a single ordered CAD step."""
+    errors: List[str] = []
+    if not isinstance(step, dict):
+        return None, [f"Step #{index + 1} must be a JSON object."]
+
+    action = str(step.get("action", "")).strip()
+    if action not in ALLOWED_ACTIONS:
+        errors.append(f"Step #{index + 1} uses disallowed action '{action}'.")
+        return None, errors
+
+    if review_only and action in MUTATING_ACTIONS:
+        errors.append(
+            f"Step #{index + 1} ('{action}') is blocked because Review Only mode is enabled."
+        )
+        return None, errors
+
+    step_id = str(step.get("id", f"step_{index + 1}")).strip() or f"step_{index + 1}"
+    label = str(step.get("label", action.replace("_", " ").title())).strip()
+    params = step.get("params", {})
+    if not isinstance(params, dict):
+        errors.append(f"Step #{index + 1} ('{action}') params must be a JSON object.")
+        return None, errors
+
+    for req_key in REQUIRED_STEP_PARAMS.get(action, ()):
+        if req_key not in params or params[req_key] in (None, ""):
+            errors.append(f"Step #{index + 1} ('{action}') is missing required field '{req_key}'.")
+
+    # Validate expression fields inside step params.
+    expr_fields = (
+        "expression",
+        "width",
+        "height",
+        "diameter",
+        "distance",
+        "radius",
+        "taper_angle",
+    )
+    for field in expr_fields:
+        if field in params and params[field] not in (None, ""):
+            if not is_safe_expression(params[field]):
+                errors.append(
+                    f"Step #{index + 1} ('{action}') has unsafe expression in '{field}': '{params[field]}'."
+                )
+
+    if action == "upsert_parameter":
+        _, p_errors = validate_parameter(params, index)
+        errors.extend(p_errors)
+
+    if action == "sketch_line_loop":
+        points = params.get("points")
+        if not isinstance(points, list) or len(points) < 3:
+            errors.append(f"Step #{index + 1} ('sketch_line_loop') requires at least 3 [x, y] points.")
+        else:
+            for pt_idx, pt in enumerate(points):
+                if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                    errors.append(
+                        f"Step #{index + 1} point #{pt_idx + 1} must be a 2-element [x, y] coordinate."
+                    )
+
+    if errors:
+        return None, errors
+
+    return {
+        "id": step_id,
+        "action": action,
+        "label": label,
+        "params": params,
+    }, []
+
+
+def validate_plan(plan: Any, review_only: bool = False) -> Dict[str, Any]:
+    """Validate and normalise a complete PARMA JSON plan.
+
+    Raises PlanValidationError if any rule fails.
+    """
+    if not isinstance(plan, dict):
+        raise PlanValidationError(["Plan must be a JSON object."])
+
+    errors: List[str] = []
+    title = str(plan.get("title", "PARMA Plan")).strip() or "PARMA Plan"
+    summary = str(plan.get("summary", "")).strip()
+
+    raw_parameters = plan.get("parameters", [])
+    if not isinstance(raw_parameters, list):
+        errors.append("'parameters' must be a JSON array.")
+        raw_parameters = []
+
+    if review_only and len(raw_parameters) > 0:
+        errors.append("Parameter edits are blocked because Review Only mode is enabled.")
+
+    normalised_parameters: List[Dict[str, Any]] = []
+    seen_param_names = set()
+    for idx, raw_param in enumerate(raw_parameters):
+        clean_param, p_errors = validate_parameter(raw_param, idx)
+        if p_errors:
+            errors.extend(p_errors)
+        elif clean_param is not None:
+            if clean_param["name"] in seen_param_names:
+                errors.append(f"Duplicate parameter name '{clean_param['name']}'.")
+            else:
+                seen_param_names.add(clean_param["name"])
+                normalised_parameters.append(clean_param)
+
+    raw_steps = plan.get("steps", [])
+    if not isinstance(raw_steps, list):
+        errors.append("'steps' must be a JSON array.")
+        raw_steps = []
+
+    normalised_steps: List[Dict[str, Any]] = []
+    for idx, raw_step in enumerate(raw_steps):
+        clean_step, s_errors = validate_step(raw_step, idx, review_only=review_only)
+        if s_errors:
+            errors.extend(s_errors)
+        elif clean_step is not None:
+            normalised_steps.append(clean_step)
+
+    if errors:
+        raise PlanValidationError(errors)
+
+    return {
+        "title": title,
+        "summary": summary,
+        "parameters": normalised_parameters,
+        "steps": normalised_steps,
+    }
+
+
+def plan_has_mutations(plan: Optional[Dict[str, Any]]) -> bool:
+    """Return True if the plan defines parameters or any mutating CAD step."""
+    if not isinstance(plan, dict):
+        return False
+    if plan.get("parameters"):
+        return True
+    for step in plan.get("steps", []):
+        if isinstance(step, dict) and step.get("action") in MUTATING_ACTIONS:
+            return True
+    return False
+
+
+def extract_plan_from_response(raw_text: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Extract a plain-English reply and optional JSON plan from an AI response.
+
+    Supports either a top-level JSON object with {'reply': ..., 'plan': ...}
+    or prose followed by a fenced ```json ... ``` block.
+    """
+    text = (raw_text or "").strip()
+    if not text:
+        return "", None
+
+    # Case 1: entire response is a JSON object.
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            if "reply" in parsed or "plan" in parsed:
+                reply = str(parsed.get("reply", "")).strip()
+                plan = parsed.get("plan")
+                return reply, plan if isinstance(plan, dict) else None
+            if "steps" in parsed or "parameters" in parsed:
+                return str(parsed.get("summary", "Proposed parametric plan ready for review.")), parsed
+    except json.JSONDecodeError:
+        pass
+
+    # Case 2: prose with a fenced ```json ... ``` block.
+    fence_match = re.search(r"```json\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        json_str = fence_match.group(1)
+        prose = (text[: fence_match.start()] + text[fence_match.end() :]).strip()
+        try:
+            parsed = json.loads(json_str)
+            if isinstance(parsed, dict):
+                if "plan" in parsed and isinstance(parsed["plan"], dict):
+                    reply = str(parsed.get("reply", "")).strip() or prose
+                    return reply, parsed["plan"]
+                return prose or str(parsed.get("summary", "")), parsed
+        except json.JSONDecodeError:
+            pass
+
+    return text, None

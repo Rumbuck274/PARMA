@@ -1,0 +1,13 @@
+{
+  "autodeskProduct": "Fusion",
+  "type": "addin",
+  "id": "b7c4e1a0-5d92-4f8b-9a3e-6c2d1f0a8e4b",
+  "author": "Rumbuck274",
+  "description": {
+    "": "PARMA (Parametric AI Review and Modelling Assistant): local-key parametric CAD coworker for Autodesk Fusion."
+  },
+  "version": "0.1.0",
+  "runOnStartup": false,
+  "supportedOS": "windows|mac",
+  "editEnabled": true
+}

@@ -1,0 +1,81 @@
+name: Build and Release PARMA
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override for a downloadable test build (e.g. 0.1.0-test.1)"
+        required: false
+        type: string
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        id: setup-py314
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          allow-prereleases: true
+        continue-on-error: true
+
+      - name: Ensure Python 3.12+ fallback if 3.14 is not yet on runner
+        if: steps.setup-py314.outcome == 'failure'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build release packages
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            python3 package.py --version "${{ inputs.version }}"
+          else
+            python3 package.py
+          fi
+
+      - name: Upload standard Add-In zip artifact (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: parma-addin-zip
+          path: |
+            dist/PARMA-v*.zip
+            !dist/PARMA-v*-Bundle.zip
+          compression-level: 0
+
+      - name: Upload ApplicationPlugins Bundle zip and checksums (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: parma-bundle-and-checksums
+          path: |
+            dist/PARMA-v*-Bundle.zip
+            dist/SHA256SUMS.txt
+          compression-level: 0
+
+      - name: Publish GitHub Release on version tag
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v3
+        with:
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          files: |
+            dist/PARMA-v*.zip
+            dist/PARMA-v*-Bundle.zip
+            installer/install.bat
+            installer/Install.ps1
+            installer/install.sh
+            dist/SHA256SUMS.txt

@@ -1,0 +1,21 @@
+# Local secrets and user configuration
+config.json
+*.env
+.env
+.env.*
+.parma/
+*.log
+
+# Python bytecode and build artefacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
