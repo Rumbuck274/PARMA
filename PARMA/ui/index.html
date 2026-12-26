@@ -632,35 +632,118 @@
         updateVisionToggleState();
       }
 
+      function collectDraftProviderConfig() {
+        const draft = {};
+        el.providerFieldsContainer.querySelectorAll("input[data-field-key]").forEach((inp) => {
+          draft[inp.dataset.fieldKey] = inp.type === "number" ? Number(inp.value) : inp.value;
+        });
+        return draft;
+      }
+
+      let modelFetchTimer = null;
+
+      function requestSuitableModels() {
+        const provider = getActiveProviderObj();
+        if (!provider) return;
+        const statusEl = document.getElementById("modelFetchStatus");
+        if (statusEl) statusEl.textContent = "Fetching CAD-suitable models...";
+        sendToFusion("fetch_models", {
+          provider_id: provider.id,
+          draft_config: collectDraftProviderConfig(),
+        }).then((ack) => {
+          if (!ack.ok && statusEl) {
+            statusEl.textContent = ack.error || "Could not start model lookup.";
+          }
+        });
+      }
+
       function renderProviderSettingsFields() {
         const provider = getActiveProviderObj();
         el.providerFieldsContainer.innerHTML = "";
         if (!provider) return;
 
         const saved = (state.config.providers && state.config.providers[provider.id]) || {};
+        let hasSavedSecret = false;
+
         for (const field of provider.config_schema || []) {
           const wrap = document.createElement("div");
           wrap.className = "field";
-          const label = document.createElement("label");
-          const inputId = "cfg_" + provider.id + "_" + field.key;
-          label.setAttribute("for", inputId);
-          label.textContent = field.label || field.key;
+
+          const isModelField = field.key === "model" || field.key === "deployment";
+          if (isModelField) {
+            const labelRow = document.createElement("div");
+            labelRow.style.display = "flex";
+            labelRow.style.justifyContent = "space-between";
+            labelRow.style.alignItems = "center";
+            const label = document.createElement("label");
+            label.setAttribute("for", "cfg_" + provider.id + "_" + field.key);
+            label.textContent = field.label || field.key;
+            const fetchBtn = document.createElement("button");
+            fetchBtn.type = "button";
+            fetchBtn.id = "fetchModelsBtn";
+            fetchBtn.textContent = "Fetch Suitable Models";
+            fetchBtn.style.padding = "2px 7px";
+            fetchBtn.style.fontSize = "11px";
+            fetchBtn.addEventListener("click", requestSuitableModels);
+            labelRow.appendChild(label);
+            labelRow.appendChild(fetchBtn);
+            wrap.appendChild(labelRow);
+          } else {
+            const label = document.createElement("label");
+            label.setAttribute("for", "cfg_" + provider.id + "_" + field.key);
+            label.textContent = field.label || field.key;
+            wrap.appendChild(label);
+          }
 
           const input = document.createElement("input");
-          input.id = inputId;
+          input.id = "cfg_" + provider.id + "_" + field.key;
           input.dataset.fieldKey = field.key;
           input.type = field.secret ? "password" : (field.type === "number" ? "number" : "text");
           input.autocomplete = "off";
           if (field.secret) {
+            if (saved[field.key]) hasSavedSecret = true;
             input.placeholder = saved[field.key] ? "Saved (" + saved[field.key] + ")" : "Enter local key";
             input.value = "";
+            // Automatically fetch CAD-suitable models once a key is entered or pasted.
+            input.addEventListener("change", () => {
+              if (input.value.trim().length >= 8) requestSuitableModels();
+            });
+            input.addEventListener("input", () => {
+              if (modelFetchTimer) clearTimeout(modelFetchTimer);
+              if (input.value.trim().length >= 12) {
+                modelFetchTimer = setTimeout(requestSuitableModels, 650);
+              }
+            });
           } else {
             input.value = saved[field.key] !== undefined ? String(saved[field.key]) : String(field.default || "");
           }
 
-          wrap.appendChild(label);
           wrap.appendChild(input);
+
+          if (isModelField) {
+            const select = document.createElement("select");
+            select.id = "fetchedModelsSelect";
+            select.hidden = true;
+            select.setAttribute("aria-label", "Available CAD-suitable models");
+            select.addEventListener("change", () => {
+              if (select.value) input.value = select.value;
+            });
+            wrap.appendChild(select);
+
+            const status = document.createElement("div");
+            status.id = "modelFetchStatus";
+            status.className = "hint";
+            status.textContent = "Filters out image, video, audio, embedding, and moderation models automatically.";
+            wrap.appendChild(status);
+          }
+
           el.providerFieldsContainer.appendChild(wrap);
+        }
+
+        // Auto-fetch models on open if a key is already saved or for local keyless providers.
+        const isLocalKeyless = provider.id === "ollama_native" || provider.id === "openai_compatible";
+        if (hasSavedSecret || isLocalKeyless) {
+          requestSuitableModels();
         }
       }
 
@@ -786,6 +869,39 @@
                   addMessage("system", ack.message || ack.error || "Installing update...");
                 });
               }
+            }
+          } else if (action === "models_loaded") {
+            const active = getActiveProviderObj();
+            if (!active || (data.provider_id && data.provider_id !== active.id)) return "ok";
+            const statusEl = document.getElementById("modelFetchStatus");
+            const selectEl = document.getElementById("fetchedModelsSelect");
+            const modelInput =
+              el.providerFieldsContainer.querySelector('input[data-field-key="model"]') ||
+              el.providerFieldsContainer.querySelector('input[data-field-key="deployment"]');
+            if (statusEl) {
+              statusEl.textContent = data.message || (data.ok ? "Models loaded." : "Could not fetch models.");
+            }
+            if (selectEl && data.ok && Array.isArray(data.models) && data.models.length > 0) {
+              selectEl.innerHTML = "";
+              for (const m of data.models) {
+                const opt = document.createElement("option");
+                opt.value = m.id;
+                opt.textContent = m.label || m.id;
+                selectEl.appendChild(opt);
+              }
+              selectEl.hidden = false;
+              if (modelInput) {
+                const currentVal = modelInput.value.trim();
+                const match = data.models.find((m) => m.id === currentVal);
+                if (match) {
+                  selectEl.value = currentVal;
+                } else {
+                  selectEl.value = data.models[0].id;
+                  modelInput.value = data.models[0].id;
+                }
+              }
+            } else if (selectEl) {
+              selectEl.hidden = true;
             }
           } else if (action === "error") {
             el.sendBtn.disabled = false;

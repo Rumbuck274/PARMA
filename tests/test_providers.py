@@ -258,6 +258,111 @@ class TestProvidersAndConfigIsolation(unittest.TestCase):
         self.assertEqual(res_o["reply"], "Ollama ok.")
         self.assertFalse(ollama_req["body"]["stream"])
 
+    def test_cad_model_filter_excludes_nanobanana_image_audio_video_embeddings(self) -> None:
+        from PARMA.providers.base import filter_cad_models, is_cad_suitable_model
+
+        unsuitable = [
+            "nanobanana",
+            "nano-banana-pro",
+            "gemini-2.5-flash-image-preview",
+            "imagen-3.0-generate-002",
+            "veo-2.0-generate-001",
+            "lyria-realtime-exp",
+            "text-embedding-004",
+            "dall-e-3",
+            "gpt-image-1",
+            "whisper-1",
+            "tts-1-hd",
+            "omni-moderation-latest",
+            "nomic-embed-text:latest",
+            "llama-guard-3-8b",
+        ]
+        for mid in unsuitable:
+            self.assertFalse(is_cad_suitable_model(mid), f"Expected '{mid}' to be filtered out")
+
+        suitable = [
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "claude-sonnet-4-20250514",
+            "gpt-4.1",
+            "grok-3",
+            "deepseek-chat",
+            "qwen2.5-coder:7b",
+            "mistral-large-latest",
+            "command-a-03-2025",
+        ]
+        for mid in suitable:
+            self.assertTrue(is_cad_suitable_model(mid), f"Expected '{mid}' to be kept")
+
+        # OpenRouter modality metadata check
+        self.assertFalse(
+            is_cad_suitable_model("custom/art-model", {"architecture": {"modality": "text->image"}})
+        )
+        self.assertTrue(
+            is_cad_suitable_model("custom/cad-llm", {"architecture": {"modality": "text+image->text"}})
+        )
+
+        # Gemini list_models integration: filters out nanobanana, imagen, embedding, and non-generateContent
+        def fake_gemini_models(req, timeout=20):
+            return _FakeHTTPResp(
+                {
+                    "models": [
+                        {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/nanobanana-preview", "displayName": "NanoBanana", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-2.5-flash-image-preview", "displayName": "Gemini Image", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/imagen-3.0-generate-002", "displayName": "Imagen 3", "supportedGenerationMethods": ["predict"]},
+                        {"name": "models/text-embedding-004", "displayName": "Text Embedding", "supportedGenerationMethods": ["embedContent"]},
+                    ]
+                }
+            )
+
+        gem_res = GeminiProvider(urlopen_fn=fake_gemini_models).list_models({"api_key": "gem-key"})
+        self.assertTrue(gem_res["ok"])
+        gem_ids = [m["id"] for m in gem_res["models"]]
+        self.assertEqual(gem_ids, ["gemini-2.5-pro", "gemini-2.5-flash"])
+        self.assertEqual(gem_res["filtered_out"], 4)
+
+        # OpenAI-compatible list_models integration
+        def fake_openai_models(req, timeout=20):
+            return _FakeHTTPResp(
+                {
+                    "data": [
+                        {"id": "gpt-4.1"},
+                        {"id": "dall-e-3"},
+                        {"id": "whisper-1"},
+                        {"id": "text-embedding-3-large"},
+                        {"id": "gpt-4o"},
+                    ]
+                }
+            )
+
+        oa_res = OpenAIProvider(urlopen_fn=fake_openai_models).list_models({"api_key": "sk-test"})
+        self.assertTrue(oa_res["ok"])
+        self.assertEqual([m["id"] for m in oa_res["models"]], ["gpt-4.1", "gpt-4o"])
+        self.assertEqual(oa_res["filtered_out"], 3)
+
+        # Ollama native /api/tags list_models integration
+        def fake_ollama_tags(req, timeout=10):
+            return _FakeHTTPResp(
+                {
+                    "models": [
+                        {"name": "qwen2.5-coder:7b"},
+                        {"name": "nomic-embed-text:latest"},
+                        {"name": "llama3.2:latest"},
+                    ]
+                }
+            )
+
+        ol_res = OllamaNativeProvider(urlopen_fn=fake_ollama_tags).list_models({})
+        self.assertTrue(ol_res["ok"])
+        self.assertEqual([m["id"] for m in ol_res["models"]], ["qwen2.5-coder:7b", "llama3.2:latest"])
+        self.assertEqual(ol_res["filtered_out"], 1)
+
+        # Filter helper preserves preferred default at index 0
+        ordered = filter_cad_models([{"id": "alpha-llm"}, {"id": "preferred-llm"}], preferred_default="preferred-llm")
+        self.assertEqual(ordered["models"][0]["id"], "preferred-llm")
+
     def test_mask_secret_helper(self) -> None:
         self.assertEqual(mask_secret(""), "")
         self.assertEqual(mask_secret("abc"), "****")

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from PARMA.core.plan_schema import extract_plan_from_response
-from PARMA.providers.base import BaseProvider
+from PARMA.providers.base import BaseProvider, filter_cad_models
 
 
 class OllamaNativeProvider(BaseProvider):
@@ -50,6 +50,30 @@ class OllamaNativeProvider(BaseProvider):
 
     def __init__(self, urlopen_fn: Optional[Callable[..., Any]] = None) -> None:
         self._urlopen = urlopen_fn or urllib.request.urlopen
+
+    def list_models(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Fetch locally pulled Ollama models from /api/tags and filter out embeddings."""
+        endpoint = str(config.get("endpoint_url") or "http://127.0.0.1:11434/api/chat").strip().rstrip("/")
+        tags_url = endpoint[: -len("/api/chat")] + "/api/tags" if endpoint.endswith("/api/chat") else "http://127.0.0.1:11434/api/tags"
+        req = urllib.request.Request(tags_url, headers={"Accept": "application/json"}, method="GET")
+        try:
+            with self._urlopen(req, timeout=10) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            return {
+                "ok": False,
+                "models": [],
+                "total_fetched": 0,
+                "filtered_out": 0,
+                "message": f"Could not reach local Ollama at '{tags_url}': {exc}",
+            }
+
+        raw_models = [
+            {"id": str(item.get("name", "")), "label": str(item.get("name", "")), "metadata": item}
+            for item in (parsed.get("models") or [])
+            if isinstance(item, dict) and item.get("name")
+        ]
+        return filter_cad_models(raw_models, preferred_default="qwen2.5-coder:7b")
 
     def send_turn(
         self,

@@ -133,7 +133,9 @@ PARMA ships with **21 pure-stdlib adapters** covering all major publicly availab
   - Endpoint URL: `http://127.0.0.1:1234/v1/chat/completions`
   - API Key: *(leave blank)*
 - **Any Cloud API (OpenAI, Anthropic, Google Gemini, xAI, Mistral, DeepSeek, Groq, OpenRouter, etc.):**
-  - Pick the provider from the dropdown, open **Settings**, paste your personal API key (saved strictly locally in `~/.parma/config.json`), and click **Save Locally**.
+  - Pick the provider from the dropdown, open **Settings**, and paste your personal API key (saved strictly locally in `~/.parma/config.json`).
+  - PARMA automatically queries your provider's `/models` endpoint in the background (or click **Fetch Suitable Models**) and filters out non-modelling models (image generators like NanoBanana, Imagen, DALL-E, and Flux; video/audio/TTS/transcription models like Veo, Whisper, and Lyria; embeddings; rerankers; and moderation models) so only text/multimodal chat LLMs suitable for parametric CAD appear in the model picker.
+  - Click **Save Locally**.
 
 ---
 

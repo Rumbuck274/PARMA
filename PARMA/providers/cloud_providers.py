@@ -111,6 +111,31 @@ class PerplexityProvider(OpenAICompatibleProvider):
     default_model = "sonar-pro"
     config_schema = _schema(default_endpoint, default_model, "Perplexity API Key")
 
+    def list_models(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Perplexity does not expose a public GET /models endpoint; return known Sonar chat models."""
+        api_key = str(config.get("api_key") or "").strip()
+        if not api_key:
+            return {
+                "ok": False,
+                "models": [],
+                "total_fetched": 0,
+                "filtered_out": 0,
+                "message": "Enter your Perplexity API key to use Sonar models.",
+            }
+        known = [
+            {"id": "sonar-pro", "label": "sonar-pro"},
+            {"id": "sonar", "label": "sonar"},
+            {"id": "sonar-reasoning-pro", "label": "sonar-reasoning-pro"},
+            {"id": "sonar-reasoning", "label": "sonar-reasoning"},
+        ]
+        return {
+            "ok": True,
+            "models": known,
+            "total_fetched": len(known),
+            "filtered_out": 0,
+            "message": "Loaded 4 Perplexity Sonar chat models (Perplexity does not expose a /models list API).",
+        }
+
 
 class TogetherAIProvider(OpenAICompatibleProvider):
     """Together AI open-weights inference API."""

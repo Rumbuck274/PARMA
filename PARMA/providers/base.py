@@ -64,6 +64,138 @@ PARAMETRIC RULES:
 """
 
 
+# Substrings identifying models unsuitable for parametric JSON/CAD modelling
+# (image/video/audio generators, embeddings, rerankers, moderation, legacy completions).
+UNSUITABLE_MODEL_SUBSTRINGS = (
+    "nanobanana",
+    "nano-banana",
+    "imagen",
+    "dall-e",
+    "dalle",
+    "gpt-image",
+    "image-preview",
+    "image-gen",
+    "image-edit",
+    "-image",
+    "flux",
+    "stable-diffusion",
+    "sdxl",
+    "sd3",
+    "midjourney",
+    "ideogram",
+    "recraft",
+    "seedream",
+    "cogview",
+    "wanx",
+    "veo",
+    "sora",
+    "kling",
+    "luma",
+    "pika",
+    "video",
+    "whisper",
+    "tts",
+    "stt",
+    "transcribe",
+    "speech",
+    "audio",
+    "realtime",
+    "lyria",
+    "music",
+    "voxtral",
+    "embed",
+    "rerank",
+    "bge-",
+    "mxbai-",
+    "minilm",
+    "voyage",
+    "moderation",
+    "guard",
+    "shieldgemma",
+    "classifier",
+    "ocr",
+    "aqa",
+    "bison",
+    "gecko",
+    "davinci-002",
+    "babbage-002",
+    "text-davinci",
+    "computer-use",
+    "robotics",
+)
+
+
+def is_cad_suitable_model(model_id: str, metadata: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True if a model is a text/multimodal chat LLM suitable for CAD modelling.
+
+    Filters out image generators (such as nanobanana, Imagen, DALL-E, Flux),
+    video/audio/TTS/transcription models, embeddings, rerankers, and moderation models.
+    """
+    cleaned = str(model_id or "").strip().lower()
+    if not cleaned:
+        return False
+
+    for bad in UNSUITABLE_MODEL_SUBSTRINGS:
+        if bad in cleaned:
+            return False
+
+    if isinstance(metadata, dict):
+        # Gemini: require generateContent support.
+        methods = metadata.get("supportedGenerationMethods")
+        if isinstance(methods, list) and "generateContent" not in methods:
+            return False
+
+        # Cohere: require chat endpoint support.
+        endpoints = metadata.get("endpoints")
+        if isinstance(endpoints, list) and "chat" not in endpoints:
+            return False
+
+        # OpenRouter: require text output modality (exclude ->image / ->audio).
+        arch = metadata.get("architecture")
+        if isinstance(arch, dict):
+            modality = str(arch.get("modality", "")).lower()
+            if "->" in modality and not modality.endswith("text"):
+                return False
+
+    return True
+
+
+def filter_cad_models(
+    raw_models: List[Dict[str, Any]],
+    preferred_default: str = "",
+) -> Dict[str, Any]:
+    """Filter raw provider model records down to CAD-suitable chat/code LLMs."""
+    total_fetched = len(raw_models)
+    suitable: List[Dict[str, str]] = []
+    seen = set()
+
+    for entry in raw_models:
+        if not isinstance(entry, dict):
+            continue
+        mid = str(entry.get("id", "")).strip()
+        if not mid or mid in seen:
+            continue
+        if not is_cad_suitable_model(mid, entry.get("metadata")):
+            continue
+        seen.add(mid)
+        label = str(entry.get("label") or mid).strip()
+        suitable.append({"id": mid, "label": label})
+
+    # Keep the preferred default model at the top if present, otherwise sort cleanly.
+    suitable.sort(key=lambda m: (0 if preferred_default and m["id"] == preferred_default else 1, m["id"].lower()))
+    filtered_out = max(0, total_fetched - len(suitable))
+    return {
+        "ok": True,
+        "models": suitable,
+        "total_fetched": total_fetched,
+        "filtered_out": filtered_out,
+        "message": (
+            f"Loaded {len(suitable)} CAD-suitable model(s) "
+            f"(filtered out {filtered_out} non-modelling model(s))."
+        ),
+    }
+
+
 class BaseProvider(ABC):
     """Base contract for all built-in and user-supplied PARMA AI adapters."""
 
@@ -83,6 +215,16 @@ class BaseProvider(ABC):
     ) -> Dict[str, Any]:
         """Send one conversation turn and return {'reply': str, 'plan': dict | None, 'raw_meta': dict}."""
         raise NotImplementedError
+
+    def list_models(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Fetch available models for this provider and filter to CAD-suitable LLMs."""
+        return {
+            "ok": False,
+            "models": [],
+            "total_fetched": 0,
+            "filtered_out": 0,
+            "message": f"Model listing is not implemented for {self.name}. Enter a model name manually.",
+        }
 
     def describe(self) -> Dict[str, Any]:
         """Return safe metadata for populating the palette UI provider dropdown."""

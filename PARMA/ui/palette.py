@@ -263,6 +263,9 @@ class ParmaPaletteController:
             self.reload_providers()
             return {"ok": True, "config": self.config_store.get_sanitised_config()}
 
+        if action == "fetch_models":
+            return self._start_fetch_models(payload)
+
         if action == "estimate_context":
             include_summary = bool(payload.get("include_summary", False))
             prompt_text = str(payload.get("prompt", ""))
@@ -466,6 +469,33 @@ class ParmaPaletteController:
 
         self.bridge.run_in_background("ai_turn", _worker, result_event_type="ai_reply")
         return {"ok": True, "queued": True, "message": "Sent request to AI provider..."}
+
+    def _start_fetch_models(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = self.config_store.load_config()
+        provider_id = str(payload.get("provider_id") or cfg.get("active_provider") or "openai_compatible")
+        provider = self._providers.get(provider_id)
+        if provider is None:
+            return {"ok": False, "error": f"AI provider '{provider_id}' is not loaded."}
+
+        merged_cfg = self.config_store.get_provider_config(provider_id)
+        draft = payload.get("draft_config") or {}
+        if isinstance(draft, dict):
+            for key, val in draft.items():
+                if isinstance(val, str):
+                    cleaned = val.strip()
+                    if not cleaned or cleaned.startswith("****"):
+                        continue
+                    merged_cfg[key] = cleaned
+                elif val is not None:
+                    merged_cfg[key] = val
+
+        def _worker() -> Dict[str, Any]:
+            result = provider.list_models(merged_cfg)
+            result["provider_id"] = provider_id
+            return result
+
+        self.bridge.run_in_background("fetch_models", _worker, result_event_type="models_loaded")
+        return {"ok": True, "queued": True, "message": f"Fetching CAD-suitable models for {provider.name}..."}
 
     def _handle_export(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         fmt = str(payload.get("format", "stl")).lower()

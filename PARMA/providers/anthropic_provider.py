@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from PARMA.core.plan_schema import extract_plan_from_response
-from PARMA.providers.base import BaseProvider
+from PARMA.providers.base import BaseProvider, filter_cad_models
 
 
 class AnthropicProvider(BaseProvider):
@@ -63,6 +63,50 @@ class AnthropicProvider(BaseProvider):
 
     def __init__(self, urlopen_fn: Optional[Callable[..., Any]] = None) -> None:
         self._urlopen = urlopen_fn or urllib.request.urlopen
+
+    def list_models(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Fetch available Claude models from /v1/models and filter to CAD-suitable LLMs."""
+        api_key = str(config.get("api_key") or "").strip()
+        if not api_key:
+            return {
+                "ok": False,
+                "models": [],
+                "total_fetched": 0,
+                "filtered_out": 0,
+                "message": "Enter your Anthropic API key to load available Claude models.",
+            }
+
+        endpoint = str(config.get("endpoint_url") or "https://api.anthropic.com/v1/messages").strip().rstrip("/")
+        models_url = endpoint[: -len("/messages")] + "/models" if endpoint.endswith("/messages") else "https://api.anthropic.com/v1/models"
+        headers = {
+            "Accept": "application/json",
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "User-Agent": "PARMA-Fusion-AddIn/0.1",
+        }
+        req = urllib.request.Request(models_url, headers=headers, method="GET")
+        try:
+            with self._urlopen(req, timeout=20) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            return {
+                "ok": False,
+                "models": [],
+                "total_fetched": 0,
+                "filtered_out": 0,
+                "message": f"Could not fetch Anthropic models: {exc}",
+            }
+
+        raw_models = [
+            {
+                "id": str(item.get("id", "")),
+                "label": str(item.get("display_name") or item.get("id", "")),
+                "metadata": item,
+            }
+            for item in (parsed.get("data") or [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+        return filter_cad_models(raw_models, preferred_default="claude-sonnet-4-20250514")
 
     def send_turn(
         self,

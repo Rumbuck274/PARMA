@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from PARMA.core.plan_schema import extract_plan_from_response
-from PARMA.providers.base import BaseProvider
+from PARMA.providers.base import BaseProvider, filter_cad_models
 
 
 class AzureOpenAIProvider(BaseProvider):
@@ -63,6 +63,42 @@ class AzureOpenAIProvider(BaseProvider):
 
     def __init__(self, urlopen_fn: Optional[Callable[..., Any]] = None) -> None:
         self._urlopen = urlopen_fn or urllib.request.urlopen
+
+    def list_models(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Fetch CAD-suitable models from an Azure OpenAI resource."""
+        resource = str(config.get("resource_endpoint") or "").strip().rstrip("/")
+        api_version = str(config.get("api_version") or "2024-10-21").strip()
+        api_key = str(config.get("api_key") or "").strip()
+        if not resource or not api_key:
+            return {
+                "ok": False,
+                "models": [],
+                "total_fetched": 0,
+                "filtered_out": 0,
+                "message": "Enter your Azure Resource Endpoint and API key to list models.",
+            }
+
+        models_url = f"{resource}/openai/models?api-version={api_version}"
+        headers = {"Accept": "application/json", "api-key": api_key, "User-Agent": "PARMA-Fusion-AddIn/0.1"}
+        req = urllib.request.Request(models_url, headers=headers, method="GET")
+        try:
+            with self._urlopen(req, timeout=20) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            return {
+                "ok": False,
+                "models": [],
+                "total_fetched": 0,
+                "filtered_out": 0,
+                "message": f"Could not list Azure OpenAI models ({exc}). Enter your Azure Deployment Name directly.",
+            }
+
+        raw_models = [
+            {"id": str(item.get("id", "")), "label": str(item.get("id", "")), "metadata": item}
+            for item in (parsed.get("data") or [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+        return filter_cad_models(raw_models, preferred_default=str(config.get("deployment") or "gpt-4o"))
 
     def send_turn(
         self,

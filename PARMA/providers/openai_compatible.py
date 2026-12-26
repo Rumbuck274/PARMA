@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from PARMA.core.plan_schema import extract_plan_from_response
-from PARMA.providers.base import BaseProvider
+from PARMA.providers.base import BaseProvider, filter_cad_models
 
 
 class OpenAICompatibleProvider(BaseProvider):
@@ -25,6 +25,7 @@ class OpenAICompatibleProvider(BaseProvider):
     name = "OpenAI-Compatible / Custom Local (LM Studio, vLLM, llama.cpp)"
     supports_vision = True
     default_endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+    models_endpoint = ""
     default_model = "qwen2.5-coder:7b"
     require_api_key = False
     config_schema = [
@@ -64,6 +65,79 @@ class OpenAICompatibleProvider(BaseProvider):
     def extra_headers(self, config: Dict[str, Any]) -> Dict[str, str]:
         """Hook for subclasses needing provider-specific HTTP headers."""
         return {}
+
+    def _derive_models_url(self, config: Dict[str, Any]) -> str:
+        if self.models_endpoint:
+            return self.models_endpoint
+        raw_endpoint = config.get("endpoint_url")
+        if raw_endpoint is None:
+            raw_endpoint = self.default_endpoint
+        endpoint = str(raw_endpoint).strip().rstrip("/")
+        if not endpoint:
+            raise ValueError(f"Endpoint URL is required to fetch models for {self.name}.")
+        if endpoint.endswith("/chat/completions"):
+            return endpoint[: -len("/chat/completions")] + "/models"
+        if endpoint.endswith("/v1"):
+            return endpoint + "/models"
+        return endpoint + "/models"
+
+    def list_models(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Fetch available models via GET /models and filter to CAD-suitable LLMs."""
+        api_key = str(config.get("api_key") or "").strip()
+        if self.require_api_key and not api_key:
+            return {
+                "ok": False,
+                "models": [],
+                "total_fetched": 0,
+                "filtered_out": 0,
+                "message": f"Enter your API key for {self.name} to load available models.",
+            }
+
+        models_url = self._derive_models_url(config)
+        timeout = min(20, max(5, int(config.get("timeout_seconds") or 20)))
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "PARMA-Fusion-AddIn/0.1",
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        headers.update(self.extra_headers(config))
+
+        req = urllib.request.Request(models_url, headers=headers, method="GET")
+        try:
+            with self._urlopen(req, timeout=timeout) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return {
+                "ok": False,
+                "models": [],
+                "total_fetched": 0,
+                "filtered_out": 0,
+                "message": f"Could not list models from {self.name} (HTTP {exc.code}). You can still enter a model name manually.",
+            }
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            return {
+                "ok": False,
+                "models": [],
+                "total_fetched": 0,
+                "filtered_out": 0,
+                "message": f"Could not fetch models from {self.name}: {exc}",
+            }
+
+        items = parsed.get("data") if isinstance(parsed, dict) else parsed
+        if not isinstance(items, list):
+            items = []
+
+        raw_models = []
+        for item in items:
+            if isinstance(item, str):
+                raw_models.append({"id": item, "label": item, "metadata": {}})
+            elif isinstance(item, dict) and item.get("id"):
+                mid = str(item["id"])
+                label = str(item.get("name") or mid)
+                raw_models.append({"id": mid, "label": label, "metadata": item})
+
+        return filter_cad_models(raw_models, preferred_default=self.default_model)
 
     def send_turn(
         self,

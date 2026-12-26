@@ -8,7 +8,7 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
 from PARMA.core.plan_schema import extract_plan_from_response
-from PARMA.providers.base import BaseProvider
+from PARMA.providers.base import BaseProvider, filter_cad_models
 
 
 class CohereProvider(BaseProvider):
@@ -50,6 +50,44 @@ class CohereProvider(BaseProvider):
 
     def __init__(self, urlopen_fn: Optional[Callable[..., Any]] = None) -> None:
         self._urlopen = urlopen_fn or urllib.request.urlopen
+
+    def list_models(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Fetch Cohere chat-capable models from /v1/models?endpoint=chat."""
+        api_key = str(config.get("api_key") or "").strip()
+        if not api_key:
+            return {
+                "ok": False,
+                "models": [],
+                "total_fetched": 0,
+                "filtered_out": 0,
+                "message": "Enter your Cohere API key to load available models.",
+            }
+
+        models_url = "https://api.cohere.com/v1/models?endpoint=chat"
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "PARMA-Fusion-AddIn/0.1",
+        }
+        req = urllib.request.Request(models_url, headers=headers, method="GET")
+        try:
+            with self._urlopen(req, timeout=20) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            return {
+                "ok": False,
+                "models": [],
+                "total_fetched": 0,
+                "filtered_out": 0,
+                "message": f"Could not fetch Cohere models: {exc}",
+            }
+
+        raw_models = [
+            {"id": str(item.get("name", "")), "label": str(item.get("name", "")), "metadata": item}
+            for item in (parsed.get("models") or [])
+            if isinstance(item, dict) and item.get("name")
+        ]
+        return filter_cad_models(raw_models, preferred_default="command-a-03-2025")
 
     def send_turn(
         self,
