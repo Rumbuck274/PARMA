@@ -30,7 +30,8 @@ def estimate_context_size(payload: Any) -> Dict[str, int]:
 
 
 def _health_state_label(state: Any) -> str:
-    if adsk is not None and hasattr(adsk, "fusion"):
+    """Convert a Fusion FeatureHealthStates enum (or mock integer) to a lowercase label."""
+    if adsk is not None and hasattr(adsk, "fusion") and hasattr(adsk.fusion, "FeatureHealthStates"):
         states = adsk.fusion.FeatureHealthStates
         if state == states.HealthyFeatureHealthState:
             return "healthy"
@@ -49,6 +50,19 @@ def _health_state_label(state: Any) -> str:
     return "unknown"
 
 
+def _find_entity_safely(design: Any, token: str) -> Optional[Any]:
+    """Resolve a Fusion entityToken without crashing if the token is stale or deleted."""
+    if not token or not hasattr(design, "findEntityByToken"):
+        return None
+    try:
+        found = design.findEntityByToken(str(token))
+        if found:
+            return found[0]
+    except Exception:
+        return None
+    return None
+
+
 def read_model_summary(design: Any, max_timeline_items: int = 80) -> Dict[str, Any]:
     """Build a compact summary of the active Fusion design in metric units."""
     if design is None:
@@ -57,13 +71,13 @@ def read_model_summary(design: Any, max_timeline_items: int = 80) -> Dict[str, A
     units_mgr = getattr(design, "unitsManager", None)
     default_units = getattr(units_mgr, "defaultLengthUnits", "mm") if units_mgr else "mm"
 
-    is_parametric = False
-    if adsk is not None and hasattr(adsk, "fusion"):
+    # Determine whether Capture Design History (Parametric mode) is enabled.
+    if adsk is not None and hasattr(adsk, "fusion") and hasattr(adsk.fusion, "DesignTypes"):
         is_parametric = getattr(design, "designType", None) == adsk.fusion.DesignTypes.ParametricDesignType
     else:
         is_parametric = getattr(design, "designType", 1) == 1
 
-    # User Parameters
+    # Collect named User Parameters so the AI can reference existing parameters by name.
     parameters: List[Dict[str, Any]] = []
     user_params = getattr(design, "userParameters", None)
     if user_params is not None:
@@ -78,12 +92,12 @@ def read_model_summary(design: Any, max_timeline_items: int = 80) -> Dict[str, A
                 }
             )
 
-    # Timeline items
+    # Collect the most recent timeline items (bounded to keep LLM context compact).
     timeline_items: List[Dict[str, Any]] = []
     timeline = getattr(design, "timeline", None)
     if timeline is not None:
         total_items = getattr(timeline, "count", 0)
-        start_idx = max(0, total_items - max_timeline_items)
+        start_idx = max(0, total_items - max(1, int(max_timeline_items)))
         for idx in range(start_idx, total_items):
             item = timeline.item(idx)
             timeline_items.append(
@@ -97,7 +111,7 @@ def read_model_summary(design: Any, max_timeline_items: int = 80) -> Dict[str, A
                 }
             )
 
-    # Root component sketches & bodies
+    # Collect root component sketches and B-Rep bodies (with entityTokens for targeting).
     root = getattr(design, "rootComponent", None)
     sketches: List[str] = []
     bodies: List[Dict[str, Any]] = []
@@ -192,9 +206,9 @@ def check_interference(design: Any, entity_tokens: Optional[List[str]] = None) -
 
     if entity_tokens:
         for token in entity_tokens:
-            found = design.findEntityByToken(token)
-            if found:
-                _add_entity(found[0])
+            ent = _find_entity_safely(design, token)
+            if ent is not None:
+                _add_entity(ent)
     else:
         root = getattr(design, "rootComponent", None)
         if root is not None and getattr(root, "bRepBodies", None) is not None:
@@ -218,7 +232,7 @@ def check_interference(design: Any, entity_tokens: Optional[List[str]] = None) -
             item = results.item(idx)
             body1 = getattr(item, "entityOne", None)
             body2 = getattr(item, "entityTwo", None)
-            # Fusion reports internal volume in cubic centimetres; convert to cubic mm.
+            # Fusion reports internal volume in cubic centimetres (cm^3); 1 cm^3 = 1000 mm^3.
             vol_cm3 = float(getattr(item, "interferenceVolume", 0.0) or 0.0)
             findings.append(
                 {
@@ -245,9 +259,9 @@ def get_physical_properties(design: Any, entity_tokens: Optional[List[str]] = No
     targets: List[Any] = []
     if entity_tokens:
         for token in entity_tokens:
-            found = design.findEntityByToken(token)
-            if found:
-                targets.append(found[0])
+            ent = _find_entity_safely(design, token)
+            if ent is not None:
+                targets.append(ent)
     else:
         root = getattr(design, "rootComponent", None)
         if root is not None:
@@ -263,13 +277,14 @@ def get_physical_properties(design: Any, entity_tokens: Optional[List[str]] = No
         props = getattr(target, "physicalProperties", None)
         if props is None:
             continue
-        # Fusion internal units: mass in kg, volume in cm^3, area in cm^2, coords in cm.
+        # Fusion internal units: mass in kg, volume in cm^3, area in cm^2, coordinates in cm.
         mass_kg = float(getattr(props, "mass", 0.0) or 0.0)
         vol_cm3 = float(getattr(props, "volume", 0.0) or 0.0)
         area_cm2 = float(getattr(props, "area", 0.0) or 0.0)
         com = getattr(props, "centerOfMass", None)
         com_mm = None
         if com is not None:
+            # Convert centre-of-mass coordinates from Fusion cm to mm (* 10).
             com_mm = {
                 "x_mm": round(float(getattr(com, "x", 0.0)) * 10.0, 3),
                 "y_mm": round(float(getattr(com, "y", 0.0)) * 10.0, 3),

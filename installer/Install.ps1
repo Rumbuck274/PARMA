@@ -33,10 +33,13 @@ function Resolve-TargetZip {
 
     foreach ($dir in $searchDirs) {
         if (-not (Test-Path -LiteralPath $dir)) { continue }
-        $candidates = Get-ChildItem -Path $dir -Filter $pattern -File | Where-Object {
-            if ($InstallMode -eq "Bundle") { $true } else { $_.Name -notlike "*-Bundle.zip" }
-        } | Sort-Object LastWriteTime -Descending
-        if ($candidates) {
+        # Wrap pipeline output in @(...) so single-file matches stay an array under Set-StrictMode.
+        $candidates = @(
+            Get-ChildItem -LiteralPath $dir -Filter $pattern -File | Where-Object {
+                if ($InstallMode -eq "Bundle") { $true } else { $_.Name -notlike "*-Bundle.zip" }
+            } | Sort-Object LastWriteTime -Descending
+        )
+        if ($candidates.Count -gt 0) {
             return $candidates[0].FullName
         }
     }
@@ -45,6 +48,7 @@ function Resolve-TargetZip {
 }
 
 function Resolve-AddInsDir {
+    # Autodesk renamed "Autodesk Fusion 360" to "Autodesk Fusion"; check modern path first.
     $fusionModern = Join-Path $env:APPDATA "Autodesk\Autodesk Fusion\API\AddIns"
     $fusionLegacy = Join-Path $env:APPDATA "Autodesk\Autodesk Fusion 360\API\AddIns"
 
@@ -61,9 +65,9 @@ Write-Host "Note: Your local settings in $env:USERPROFILE\.parma will never be m
 $resolvedZip = Resolve-TargetZip -RequestedPath $ZipPath -InstallMode $Mode
 Write-Host "Using archive: $resolvedZip"
 
-# Remove Zone.Identifier / SmartScreen mark-of-the-web from downloaded zip.
+# Remove Zone.Identifier / SmartScreen mark-of-the-web from downloaded zip (use -LiteralPath for [] safety).
 try {
-    Unblock-File -Path $resolvedZip -ErrorAction SilentlyContinue
+    Unblock-File -LiteralPath $resolvedZip -ErrorAction SilentlyContinue
 } catch {
     Write-Warning "Unblock-File skipped for archive: $_"
 }
@@ -74,9 +78,9 @@ New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
 try {
     Expand-Archive -LiteralPath $resolvedZip -DestinationPath $stagingDir -Force
 
-    # Unblock extracted files so Fusion does not disable the add-in on restart.
-    Get-ChildItem -Path $stagingDir -Recurse -File | ForEach-Object {
-        try { Unblock-File -Path $_.FullName -ErrorAction SilentlyContinue } catch {}
+    # Unblock extracted files so Windows/Fusion does not block the add-in on restart.
+    Get-ChildItem -LiteralPath $stagingDir -Recurse -File | ForEach-Object {
+        try { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue } catch {}
     }
 
     $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
@@ -98,13 +102,26 @@ try {
         $destTarget = Join-Path $destBase "PARMA"
     }
 
+    $backupTarget = $null
     if (Test-Path -LiteralPath $destTarget) {
         $backupTarget = "${destTarget}.backup_${timestamp}"
         Write-Host "Backing up existing installation to: $backupTarget" -ForegroundColor Yellow
         Move-Item -LiteralPath $destTarget -Destination $backupTarget
     }
 
-    Copy-Item -LiteralPath $sourceFolder -Destination $destTarget -Recurse -Force
+    try {
+        Copy-Item -LiteralPath $sourceFolder -Destination $destTarget -Recurse -Force
+    } catch {
+        # Restore the previous installation if copying the new files fails partway through.
+        if (Test-Path -LiteralPath $destTarget) {
+            Remove-Item -LiteralPath $destTarget -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if ($backupTarget -and (Test-Path -LiteralPath $backupTarget)) {
+            Move-Item -LiteralPath $backupTarget -Destination $destTarget -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+
     Write-Host "Installed PARMA to: $destTarget" -ForegroundColor Green
 
     Write-Host ""

@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import json
 import keyword
+import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+# Actions that modify the active Fusion design (blocked when Review Only mode is enabled).
 MUTATING_ACTIONS = frozenset(
     {
         "upsert_parameter",
@@ -25,6 +27,7 @@ MUTATING_ACTIONS = frozenset(
     }
 )
 
+# Read-only inspection and export actions permitted even in Review Only mode.
 NON_MUTATING_ACTIONS = frozenset(
     {
         "export_stl",
@@ -36,18 +39,22 @@ NON_MUTATING_ACTIONS = frozenset(
     }
 )
 
+# Complete allowlist of actions accepted by ParametricBuilder.
 ALLOWED_ACTIONS = MUTATING_ACTIONS | NON_MUTATING_ACTIONS
 
+# Fusion parameter units permitted in validated plans (empty string = unitless/default).
 ALLOWED_UNITS = frozenset(
     {"", "mm", "cm", "m", "deg", "rad", "kg", "g", "kW", "W", "in", "ul"}
 )
 
+# Valid Fusion parameter / feature identifier: letter or underscore followed by up to 63 alnum/_.
 VALID_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 # Safe Fusion parameter expression characters: numbers, identifiers, spaces,
 # arithmetic operators, parentheses, decimal points, and commas for min/max.
 SAFE_EXPRESSION_CHARS_RE = re.compile(r"^[A-Za-z0-9_+\-*/^().,\s]+$")
 
+# Substrings that should never appear inside a CAD dimension expression.
 FORBIDDEN_EXPRESSION_TOKENS = (
     "__",
     "import",
@@ -65,6 +72,7 @@ FORBIDDEN_EXPRESSION_TOKENS = (
     "sys.",
 )
 
+# Required keys inside each step's "params" object, keyed by action name.
 REQUIRED_STEP_PARAMS: Dict[str, Tuple[str, ...]] = {
     "upsert_parameter": ("name", "expression", "comment"),
     "create_sketch": ("name", "plane"),
@@ -98,6 +106,7 @@ def is_safe_identifier(name: str) -> bool:
         return False
     if not VALID_NAME_RE.match(name):
         return False
+    # Reject Python keywords and dunder names to keep standalone exported scripts clean.
     if keyword.iskeyword(name) or name.startswith("__"):
         return False
     return True
@@ -105,20 +114,26 @@ def is_safe_identifier(name: str) -> bool:
 
 def is_safe_expression(expression: Any) -> bool:
     """Validate that a Fusion parameter expression contains no code injection."""
+    # Reject booleans explicitly because bool is a subclass of int in Python.
+    if isinstance(expression, bool):
+        return False
     if isinstance(expression, (int, float)):
-        return True
+        return math.isfinite(expression)
     if not isinstance(expression, str):
         return False
+
     cleaned = expression.strip()
     if not cleaned or len(cleaned) > 160:
         return False
     if not SAFE_EXPRESSION_CHARS_RE.match(cleaned):
         return False
+
     lowered = cleaned.lower()
     for token in FORBIDDEN_EXPRESSION_TOKENS:
         if token in lowered:
             return False
-    # Verify balanced parentheses.
+
+    # Verify balanced parentheses so malformed formulas fail before hitting Fusion.
     depth = 0
     for ch in cleaned:
         if ch == "(":
@@ -130,6 +145,11 @@ def is_safe_expression(expression: Any) -> bool:
     return depth == 0
 
 
+def _is_finite_number(value: Any) -> bool:
+    """Return True for finite int/float values (excluding bool)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def validate_parameter(param: Any, index: int) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Validate a single User Parameter definition."""
     errors: List[str] = []
@@ -137,14 +157,17 @@ def validate_parameter(param: Any, index: int) -> Tuple[Optional[Dict[str, Any]]
         return None, [f"Parameter #{index + 1} must be a JSON object."]
 
     name = str(param.get("name", "")).strip()
-    expression = str(param.get("expression", "")).strip()
+    raw_expression = param.get("expression", "")
+    # Preserve non-string types (e.g. bool) so is_safe_expression can reject them properly.
+    expression_for_check = raw_expression if isinstance(raw_expression, (bool, int, float)) else str(raw_expression).strip()
+    expression = str(raw_expression).strip() if not isinstance(raw_expression, bool) else ""
     unit = str(param.get("unit", "mm")).strip()
     comment = str(param.get("comment", "")).strip()
 
     if not is_safe_identifier(name):
         errors.append(f"Parameter #{index + 1} has an invalid name: '{name}'.")
-    if not is_safe_expression(expression):
-        errors.append(f"Parameter '{name or index + 1}' has an unsafe or empty expression: '{expression}'.")
+    if not is_safe_expression(expression_for_check):
+        errors.append(f"Parameter '{name or index + 1}' has an unsafe or empty expression: '{raw_expression}'.")
     if unit not in ALLOWED_UNITS:
         errors.append(f"Parameter '{name or index + 1}' has an unsupported unit: '{unit}'.")
     if not comment:
@@ -185,11 +208,14 @@ def validate_step(step: Any, index: int, review_only: bool = False) -> Tuple[Opt
         errors.append(f"Step #{index + 1} ('{action}') params must be a JSON object.")
         return None, errors
 
+    # Verify all required step parameters are present and non-empty (including whitespace-only strings).
     for req_key in REQUIRED_STEP_PARAMS.get(action, ()):
-        if req_key not in params or params[req_key] in (None, ""):
+        val = params.get(req_key)
+        is_blank_str = isinstance(val, str) and not val.strip()
+        if req_key not in params or val is None or is_blank_str:
             errors.append(f"Step #{index + 1} ('{action}') is missing required field '{req_key}'.")
 
-    # Validate expression fields inside step params.
+    # Validate expression fields inside step params so every dimension/distance is safe.
     expr_fields = (
         "expression",
         "width",
@@ -216,9 +242,14 @@ def validate_step(step: Any, index: int, review_only: bool = False) -> Tuple[Opt
             errors.append(f"Step #{index + 1} ('sketch_line_loop') requires at least 3 [x, y] points.")
         else:
             for pt_idx, pt in enumerate(points):
-                if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                if (
+                    not isinstance(pt, (list, tuple))
+                    or len(pt) != 2
+                    or not _is_finite_number(pt[0])
+                    or not _is_finite_number(pt[1])
+                ):
                     errors.append(
-                        f"Step #{index + 1} point #{pt_idx + 1} must be a 2-element [x, y] coordinate."
+                        f"Step #{index + 1} point #{pt_idx + 1} must be a 2-element numeric [x, y] coordinate."
                     )
 
     if errors:

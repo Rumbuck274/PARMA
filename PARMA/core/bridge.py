@@ -18,7 +18,7 @@ try:
 except ImportError:  # pragma: no cover - unit tests run outside Fusion
     adsk = None
 
-
+# Unique identifier registered with Fusion's CustomEvent dispatcher.
 CUSTOM_EVENT_ID = "PARMA_MainThreadBridgeEvent"
 
 
@@ -38,11 +38,16 @@ class MainThreadBridge:
         self._handlers: List[Any] = []
         self._active_threads: List[threading.Thread] = []
         self._lock = threading.Lock()
+        # Tracks whether the bridge is currently registered so late background
+        # threads finishing after add-in stop() do not fire a dead CustomEvent.
+        self._running = False
 
     def start(self) -> None:
         """Register the Fusion CustomEvent and retain its handler."""
+        self._running = True
         if self._app is None:
             return
+        # Unregister any stale event left over from an abnormal previous shutdown.
         try:
             self._app.unregisterCustomEvent(self._event_id)
         except Exception:
@@ -52,10 +57,18 @@ class MainThreadBridge:
         handler = self._build_handler()
         if handler is not None and self._custom_event is not None:
             self._custom_event.add(handler)
+            # Keep a strong Python reference so Fusion's weak C++ pointer stays valid.
             self._handlers.append(handler)
 
     def stop(self) -> None:
         """Unregister the CustomEvent cleanly on add-in shutdown."""
+        self._running = False
+        if self._custom_event is not None:
+            for handler in self._handlers:
+                try:
+                    self._custom_event.remove(handler)
+                except Exception:
+                    pass
         if self._app is not None:
             try:
                 self._app.unregisterCustomEvent(self._event_id)
@@ -72,9 +85,16 @@ class MainThreadBridge:
         }
         serialised = json.dumps(envelope, ensure_ascii=False)
         if self._app is not None and hasattr(self._app, "fireCustomEvent"):
-            self._app.fireCustomEvent(self._event_id, serialised)
+            # Skip firing if stop() has already unregistered the CustomEvent.
+            if not self._running:
+                return
+            try:
+                self._app.fireCustomEvent(self._event_id, serialised)
+            except Exception:
+                # Fusion may be shutting down while a daemon thread finishes.
+                pass
         else:
-            # Fallback for non-Fusion unit test harnesses.
+            # Direct synchronous fallback for non-Fusion unit test harnesses.
             self._on_main_thread_event(envelope)
 
     def run_in_background(
@@ -91,6 +111,7 @@ class MainThreadBridge:
                 result = worker_fn()
                 self.post_to_main_thread(result_event_type, result)
             except Exception as exc:
+                # Funnel any background failure back to the UI as a structured error event.
                 self.post_to_main_thread(
                     error_event_type,
                     {
@@ -100,15 +121,19 @@ class MainThreadBridge:
                     },
                 )
 
+        # Daemon threads never block Fusion from exiting if a request is still in flight.
         thread = threading.Thread(target=_runner, name=f"PARMA-{task_name}", daemon=True)
         with self._lock:
+            # Prune finished threads so the tracking list stays compact.
             self._active_threads = [t for t in self._active_threads if t.is_alive()]
             self._active_threads.append(thread)
         thread.start()
         return thread
 
     def _build_handler(self) -> Any:
+        """Build the Fusion CustomEventHandler that deserialises envelopes on the main thread."""
         callback = self._on_main_thread_event
+        app = self._app
         if adsk is None:
             return None
 
@@ -123,6 +148,11 @@ class MainThreadBridge:
                     if isinstance(envelope, dict):
                         callback(envelope)
                 except Exception:
-                    pass
+                    # Log to Fusion's Text Commands log if available instead of failing silently.
+                    if app is not None and hasattr(app, "log"):
+                        try:
+                            app.log(f"PARMA MainThreadBridge error:\n{traceback.format_exc()}")
+                        except Exception:
+                            pass
 
         return _BridgeEventHandler()

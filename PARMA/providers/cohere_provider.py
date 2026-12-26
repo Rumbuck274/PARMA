@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
-import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
 from PARMA.core.plan_schema import extract_plan_from_response
-from PARMA.providers.base import BaseProvider, filter_cad_models
+from PARMA.providers.base import (
+    BaseProvider,
+    build_user_agent,
+    filter_cad_models,
+    http_json_request,
+    safe_int,
+)
+
+DEFAULT_COHERE_ENDPOINT = "https://api.cohere.com/v2/chat"
 
 
 class CohereProvider(BaseProvider):
@@ -23,7 +30,7 @@ class CohereProvider(BaseProvider):
             "label": "Cohere v2 Chat Endpoint URL",
             "type": "text",
             "secret": False,
-            "default": "https://api.cohere.com/v2/chat",
+            "default": DEFAULT_COHERE_ENDPOINT,
         },
         {
             "key": "api_key",
@@ -67,13 +74,18 @@ class CohereProvider(BaseProvider):
         headers = {
             "Accept": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "PARMA-Fusion-AddIn/0.1",
+            "User-Agent": build_user_agent(),
         }
-        req = urllib.request.Request(models_url, headers=headers, method="GET")
         try:
-            with self._urlopen(req, timeout=20) as resp:
-                parsed = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
+            parsed, _ = http_json_request(
+                self._urlopen,
+                models_url,
+                headers=headers,
+                method="GET",
+                timeout=20,
+                provider_label="Cohere",
+            )
+        except RuntimeError as exc:
             return {
                 "ok": False,
                 "models": [],
@@ -97,13 +109,14 @@ class CohereProvider(BaseProvider):
         config: Dict[str, Any],
         image_path: Optional[str] = None,
     ) -> Dict[str, Any]:
-        endpoint = str(config.get("endpoint_url") or "https://api.cohere.com/v2/chat").strip()
+        """Send one chat turn to Cohere's v2 /chat endpoint."""
+        endpoint = str(config.get("endpoint_url") or DEFAULT_COHERE_ENDPOINT).strip()
         api_key = str(config.get("api_key") or "").strip()
         if not api_key:
             raise ValueError("A Cohere API key is required in PARMA Settings.")
 
         model = str(config.get("model") or "command-a-03-2025").strip()
-        timeout = max(5, int(config.get("timeout_seconds") or 60))
+        timeout = safe_int(config.get("timeout_seconds"), default=60, min_value=5)
 
         api_messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
         if context:
@@ -126,36 +139,20 @@ class CohereProvider(BaseProvider):
             "Content-Type": "application/json",
             "Accept": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "PARMA-Fusion-AddIn/0.1",
+            "User-Agent": build_user_agent(),
         }
-        req = urllib.request.Request(
+
+        parsed, status_code = http_json_request(
+            self._urlopen,
             endpoint,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers=headers,
             method="POST",
+            body=body,
+            timeout=timeout,
+            provider_label="Cohere",
         )
 
-        try:
-            with self._urlopen(req, timeout=timeout) as resp:
-                raw_bytes = resp.read()
-                status_code = getattr(resp, "status", 200)
-        except urllib.error.HTTPError as exc:
-            err_body = ""
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:400]
-            except Exception:
-                pass
-            raise RuntimeError(f"Cohere returned HTTP {exc.code}: {err_body or exc.reason}") from None
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Could not reach Cohere endpoint: {exc.reason}") from None
-        except TimeoutError:
-            raise RuntimeError(f"Cohere request timed out after {timeout} seconds.") from None
-
-        try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Cohere returned invalid JSON: {exc}") from None
-
+        # Cohere v2 returns assistant text as a list of content blocks under message.content.
         content_blocks = parsed.get("message", {}).get("content") or []
         raw_text = "\n".join(
             str(block.get("text", ""))

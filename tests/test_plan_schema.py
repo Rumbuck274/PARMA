@@ -98,6 +98,29 @@ class TestPlanSchema(unittest.TestCase):
         self.assertFalse(is_safe_expression("__import__('os').system('rm -rf')"))
         self.assertFalse(is_safe_expression("10 mm; exec('x')"))
         self.assertFalse(is_safe_expression("(10 mm + 5 mm"))
+        # Booleans and non-finite floats must never be accepted as numeric expressions.
+        self.assertFalse(is_safe_expression(True))
+        self.assertFalse(is_safe_expression(False))
+        self.assertFalse(is_safe_expression(float("nan")))
+        self.assertFalse(is_safe_expression(float("inf")))
+
+    def test_whitespace_required_field_and_non_numeric_line_loop_rejected(self) -> None:
+        bad_plan = {
+            "title": "Bad Line Loop",
+            "parameters": [],
+            "steps": [
+                {"action": "create_sketch", "params": {"name": "   ", "plane": "XY"}},
+                {
+                    "action": "sketch_line_loop",
+                    "params": {"sketch": "S1", "points": [[0, 0], ["bad", 10], [10, 0]]},
+                },
+            ],
+        }
+        with self.assertRaises(PlanValidationError) as ctx:
+            validate_plan(bad_plan)
+        joined = " ".join(ctx.exception.errors)
+        self.assertIn("missing required field 'name'", joined)
+        self.assertIn("2-element numeric [x, y]", joined)
 
     def test_extract_plan_from_fenced_json_response(self) -> None:
         raw = (

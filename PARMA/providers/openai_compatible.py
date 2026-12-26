@@ -7,15 +7,19 @@ using only Python's standard library urllib.request.
 
 from __future__ import annotations
 
-import base64
 import json
-import urllib.error
 import urllib.request
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from PARMA.core.plan_schema import extract_plan_from_response
-from PARMA.providers.base import BaseProvider, filter_cad_models
+from PARMA.providers.base import (
+    BaseProvider,
+    build_user_agent,
+    encode_image_base64,
+    filter_cad_models,
+    http_json_request,
+    safe_int,
+)
 
 
 class OpenAICompatibleProvider(BaseProvider):
@@ -63,10 +67,11 @@ class OpenAICompatibleProvider(BaseProvider):
         self._urlopen = urlopen_fn or urllib.request.urlopen
 
     def extra_headers(self, config: Dict[str, Any]) -> Dict[str, str]:
-        """Hook for subclasses needing provider-specific HTTP headers."""
+        """Hook for subclasses needing provider-specific HTTP headers (e.g. OpenRouter)."""
         return {}
 
     def _derive_models_url(self, config: Dict[str, Any]) -> str:
+        """Infer the companion GET /models URL from the configured chat completions URL."""
         if self.models_endpoint:
             return self.models_endpoint
         raw_endpoint = config.get("endpoint_url")
@@ -77,8 +82,6 @@ class OpenAICompatibleProvider(BaseProvider):
             raise ValueError(f"Endpoint URL is required to fetch models for {self.name}.")
         if endpoint.endswith("/chat/completions"):
             return endpoint[: -len("/chat/completions")] + "/models"
-        if endpoint.endswith("/v1"):
-            return endpoint + "/models"
         return endpoint + "/models"
 
     def list_models(self, config: Dict[str, Any]) -> Dict[str, Any]:
@@ -93,29 +96,36 @@ class OpenAICompatibleProvider(BaseProvider):
                 "message": f"Enter your API key for {self.name} to load available models.",
             }
 
-        models_url = self._derive_models_url(config)
-        timeout = min(20, max(5, int(config.get("timeout_seconds") or 20)))
-        headers = {
-            "Accept": "application/json",
-            "User-Agent": "PARMA-Fusion-AddIn/0.1",
-        }
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        headers.update(self.extra_headers(config))
-
-        req = urllib.request.Request(models_url, headers=headers, method="GET")
         try:
-            with self._urlopen(req, timeout=timeout) as resp:
-                parsed = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
+            models_url = self._derive_models_url(config)
+        except ValueError as exc:
             return {
                 "ok": False,
                 "models": [],
                 "total_fetched": 0,
                 "filtered_out": 0,
-                "message": f"Could not list models from {self.name} (HTTP {exc.code}). You can still enter a model name manually.",
+                "message": str(exc),
             }
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+
+        timeout = safe_int(config.get("timeout_seconds"), default=20, min_value=5, max_value=20)
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": build_user_agent(),
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        headers.update(self.extra_headers(config))
+
+        try:
+            parsed, _ = http_json_request(
+                self._urlopen,
+                models_url,
+                headers=headers,
+                method="GET",
+                timeout=timeout,
+                provider_label=self.name,
+            )
+        except RuntimeError as exc:
             return {
                 "ok": False,
                 "models": [],
@@ -147,12 +157,14 @@ class OpenAICompatibleProvider(BaseProvider):
         config: Dict[str, Any],
         image_path: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Send one chat completion turn and extract a plain-English reply + optional JSON plan."""
         raw_endpoint = config.get("endpoint_url")
         if raw_endpoint is None:
             raw_endpoint = self.default_endpoint
         endpoint = str(raw_endpoint).strip()
         if not endpoint:
             raise ValueError(f"Endpoint URL is required in PARMA Settings for {self.name}.")
+        # Convenience: allow users to enter a base '.../v1' URL without '/chat/completions'.
         if endpoint.endswith("/v1"):
             endpoint = endpoint + "/chat/completions"
 
@@ -161,36 +173,34 @@ class OpenAICompatibleProvider(BaseProvider):
         if self.require_api_key and not api_key:
             raise ValueError(f"An API key is required in PARMA Settings for {self.name}.")
 
-        timeout = max(5, int(config.get("timeout_seconds") or 60))
+        timeout = safe_int(config.get("timeout_seconds"), default=60, min_value=5)
 
         api_messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-
         if context:
             context_text = "Current Fusion context (JSON):\n" + json.dumps(context, ensure_ascii=False)
             api_messages.append({"role": "system", "content": context_text})
 
+        encoded_img = encode_image_base64(image_path) if self.supports_vision else None
         for idx, msg in enumerate(messages):
             role = msg.get("role", "user")
             content = str(msg.get("content", ""))
             is_last_user = idx == len(messages) - 1 and role == "user"
 
-            if is_last_user and image_path and self.supports_vision:
-                img_file = Path(image_path)
-                if img_file.exists() and img_file.is_file():
-                    encoded = base64.b64encode(img_file.read_bytes()).decode("ascii")
-                    api_messages.append(
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": content},
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": f"data:image/png;base64,{encoded}"},
-                                },
-                            ],
-                        }
-                    )
-                    continue
+            # Attach the opt-in viewport screenshot only to the latest user message.
+            if is_last_user and encoded_img:
+                api_messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": content},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/png;base64,{encoded_img}"},
+                            },
+                        ],
+                    }
+                )
+                continue
 
             api_messages.append({"role": role, "content": content})
 
@@ -199,39 +209,24 @@ class OpenAICompatibleProvider(BaseProvider):
             "messages": api_messages,
             "temperature": 0.2,
         }
-        payload_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
-
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "PARMA-Fusion-AddIn/0.1",
+            "User-Agent": build_user_agent(),
         }
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         headers.update(self.extra_headers(config))
 
-        req = urllib.request.Request(endpoint, data=payload_bytes, headers=headers, method="POST")
-
-        try:
-            with self._urlopen(req, timeout=timeout) as resp:
-                raw_bytes = resp.read()
-                status_code = getattr(resp, "status", 200)
-        except urllib.error.HTTPError as exc:
-            err_body = ""
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:400]
-            except Exception:
-                pass
-            raise RuntimeError(f"{self.name} returned HTTP {exc.code}: {err_body or exc.reason}") from None
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Could not reach {self.name} endpoint '{endpoint}': {exc.reason}") from None
-        except TimeoutError:
-            raise RuntimeError(f"{self.name} request timed out after {timeout} seconds.") from None
-
-        try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"{self.name} returned invalid JSON: {exc}") from None
+        parsed, status_code = http_json_request(
+            self._urlopen,
+            endpoint,
+            headers=headers,
+            method="POST",
+            body=body,
+            timeout=timeout,
+            provider_label=self.name,
+        )
 
         choices = parsed.get("choices") or []
         if not choices:
@@ -239,11 +234,12 @@ class OpenAICompatibleProvider(BaseProvider):
 
         raw_content = choices[0].get("message", {}).get("content", "")
         if isinstance(raw_content, list):
+            # Some OpenAI-compatible gateways return structured content blocks instead of a plain string.
             raw_content = "\n".join(
                 str(part.get("text", "")) for part in raw_content if isinstance(part, dict)
             )
 
-        reply, plan = extract_plan_from_response(str(raw_content))
+        reply, plan = extract_plan_from_response(str(raw_content or ""))
         return {
             "reply": reply,
             "plan": plan,

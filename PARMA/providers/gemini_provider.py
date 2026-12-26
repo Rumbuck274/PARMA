@@ -7,15 +7,21 @@ viewport screenshots via inline_data PNG parts.
 
 from __future__ import annotations
 
-import base64
 import json
-import urllib.error
 import urllib.request
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from PARMA.core.plan_schema import extract_plan_from_response
-from PARMA.providers.base import BaseProvider, filter_cad_models
+from PARMA.providers.base import (
+    BaseProvider,
+    build_user_agent,
+    encode_image_base64,
+    filter_cad_models,
+    http_json_request,
+    safe_int,
+)
+
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 
 class GeminiProvider(BaseProvider):
@@ -30,7 +36,7 @@ class GeminiProvider(BaseProvider):
             "label": "API Base URL",
             "type": "text",
             "secret": False,
-            "default": "https://generativelanguage.googleapis.com/v1beta",
+            "default": DEFAULT_GEMINI_BASE_URL,
         },
         {
             "key": "api_key",
@@ -70,18 +76,23 @@ class GeminiProvider(BaseProvider):
                 "message": "Enter your Gemini API key to load available CAD-suitable models.",
             }
 
-        base_url = str(config.get("base_url") or "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
+        base_url = str(config.get("base_url") or DEFAULT_GEMINI_BASE_URL).strip().rstrip("/")
         models_url = f"{base_url}/models?pageSize=100"
         headers = {
             "Accept": "application/json",
             "x-goog-api-key": api_key,
-            "User-Agent": "PARMA-Fusion-AddIn/0.1",
+            "User-Agent": build_user_agent(),
         }
-        req = urllib.request.Request(models_url, headers=headers, method="GET")
         try:
-            with self._urlopen(req, timeout=20) as resp:
-                parsed = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
+            parsed, _ = http_json_request(
+                self._urlopen,
+                models_url,
+                headers=headers,
+                method="GET",
+                timeout=20,
+                provider_label="Google Gemini",
+            )
+        except RuntimeError as exc:
             return {
                 "ok": False,
                 "models": [],
@@ -94,6 +105,7 @@ class GeminiProvider(BaseProvider):
         for item in parsed.get("models") or []:
             if not isinstance(item, dict) or not item.get("name"):
                 continue
+            # Gemini returns resource names like "models/gemini-2.5-pro"; strip the prefix.
             mid = str(item["name"]).removeprefix("models/")
             label = str(item.get("displayName") or mid)
             raw_models.append({"id": mid, "label": f"{label} ({mid})" if label != mid else mid, "metadata": item})
@@ -108,32 +120,34 @@ class GeminiProvider(BaseProvider):
         config: Dict[str, Any],
         image_path: Optional[str] = None,
     ) -> Dict[str, Any]:
-        base_url = str(config.get("base_url") or "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
+        """Send one conversation turn to Gemini :generateContent with optional PNG vision part."""
+        base_url = str(config.get("base_url") or DEFAULT_GEMINI_BASE_URL).strip().rstrip("/")
         api_key = str(config.get("api_key") or "").strip()
         if not api_key:
             raise ValueError("A Google Gemini API key is required in PARMA Settings.")
 
         model = str(config.get("model") or "gemini-2.5-pro").strip()
-        timeout = max(5, int(config.get("timeout_seconds") or 60))
+        timeout = safe_int(config.get("timeout_seconds"), default=60, min_value=5)
 
+        # Authenticate via x-goog-api-key header rather than ?key= query string so the
+        # secret is never written to proxy logs or error messages.
         endpoint = f"{base_url}/models/{model}:generateContent"
 
         full_system = system_prompt
         if context:
             full_system += "\n\nCurrent Fusion context (JSON):\n" + json.dumps(context, ensure_ascii=False)
 
+        encoded_img = encode_image_base64(image_path)
         contents: List[Dict[str, Any]] = []
         for idx, msg in enumerate(messages):
+            # Gemini uses "model" instead of "assistant" for assistant turns.
             role = "model" if msg.get("role") == "assistant" else "user"
             text = str(msg.get("content", ""))
             parts: List[Dict[str, Any]] = [{"text": text}]
 
             is_last_user = idx == len(messages) - 1 and role == "user"
-            if is_last_user and image_path:
-                img_file = Path(image_path)
-                if img_file.exists() and img_file.is_file():
-                    encoded = base64.b64encode(img_file.read_bytes()).decode("ascii")
-                    parts.append({"inline_data": {"mime_type": "image/png", "data": encoded}})
+            if is_last_user and encoded_img:
+                parts.append({"inline_data": {"mime_type": "image/png", "data": encoded_img}})
 
             contents.append({"role": role, "parts": parts})
 
@@ -146,35 +160,18 @@ class GeminiProvider(BaseProvider):
             "Content-Type": "application/json",
             "Accept": "application/json",
             "x-goog-api-key": api_key,
-            "User-Agent": "PARMA-Fusion-AddIn/0.1",
+            "User-Agent": build_user_agent(),
         }
-        req = urllib.request.Request(
+
+        parsed, status_code = http_json_request(
+            self._urlopen,
             endpoint,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers=headers,
             method="POST",
+            body=body,
+            timeout=timeout,
+            provider_label="Google Gemini",
         )
-
-        try:
-            with self._urlopen(req, timeout=timeout) as resp:
-                raw_bytes = resp.read()
-                status_code = getattr(resp, "status", 200)
-        except urllib.error.HTTPError as exc:
-            err_body = ""
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:400]
-            except Exception:
-                pass
-            raise RuntimeError(f"Google Gemini returned HTTP {exc.code}: {err_body or exc.reason}") from None
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Could not reach Google Gemini endpoint: {exc.reason}") from None
-        except TimeoutError:
-            raise RuntimeError(f"Google Gemini request timed out after {timeout} seconds.") from None
-
-        try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Google Gemini returned invalid JSON: {exc}") from None
 
         candidates = parsed.get("candidates") or []
         if not candidates:

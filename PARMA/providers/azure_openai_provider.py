@@ -6,15 +6,21 @@ Builds the Azure deployment URL format and authenticates via the native
 
 from __future__ import annotations
 
-import base64
 import json
-import urllib.error
 import urllib.request
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from PARMA.core.plan_schema import extract_plan_from_response
-from PARMA.providers.base import BaseProvider, filter_cad_models
+from PARMA.providers.base import (
+    BaseProvider,
+    build_user_agent,
+    encode_image_base64,
+    filter_cad_models,
+    http_json_request,
+    safe_int,
+)
+
+DEFAULT_AZURE_API_VERSION = "2024-10-21"
 
 
 class AzureOpenAIProvider(BaseProvider):
@@ -43,7 +49,7 @@ class AzureOpenAIProvider(BaseProvider):
             "label": "API Version",
             "type": "text",
             "secret": False,
-            "default": "2024-10-21",
+            "default": DEFAULT_AZURE_API_VERSION,
         },
         {
             "key": "api_key",
@@ -67,7 +73,7 @@ class AzureOpenAIProvider(BaseProvider):
     def list_models(self, config: Dict[str, Any]) -> Dict[str, Any]:
         """Fetch CAD-suitable models from an Azure OpenAI resource."""
         resource = str(config.get("resource_endpoint") or "").strip().rstrip("/")
-        api_version = str(config.get("api_version") or "2024-10-21").strip()
+        api_version = str(config.get("api_version") or DEFAULT_AZURE_API_VERSION).strip()
         api_key = str(config.get("api_key") or "").strip()
         if not resource or not api_key:
             return {
@@ -79,12 +85,21 @@ class AzureOpenAIProvider(BaseProvider):
             }
 
         models_url = f"{resource}/openai/models?api-version={api_version}"
-        headers = {"Accept": "application/json", "api-key": api_key, "User-Agent": "PARMA-Fusion-AddIn/0.1"}
-        req = urllib.request.Request(models_url, headers=headers, method="GET")
+        headers = {
+            "Accept": "application/json",
+            "api-key": api_key,
+            "User-Agent": build_user_agent(),
+        }
         try:
-            with self._urlopen(req, timeout=20) as resp:
-                parsed = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
+            parsed, _ = http_json_request(
+                self._urlopen,
+                models_url,
+                headers=headers,
+                method="GET",
+                timeout=20,
+                provider_label="Azure OpenAI",
+            )
+        except RuntimeError as exc:
             return {
                 "ok": False,
                 "models": [],
@@ -108,11 +123,12 @@ class AzureOpenAIProvider(BaseProvider):
         config: Dict[str, Any],
         image_path: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Send one chat completion turn to an Azure OpenAI deployment."""
         resource = str(config.get("resource_endpoint") or "").strip().rstrip("/")
         deployment = str(config.get("deployment") or "").strip()
-        api_version = str(config.get("api_version") or "2024-10-21").strip()
+        api_version = str(config.get("api_version") or DEFAULT_AZURE_API_VERSION).strip()
         api_key = str(config.get("api_key") or "").strip()
-        timeout = max(5, int(config.get("timeout_seconds") or 60))
+        timeout = safe_int(config.get("timeout_seconds"), default=60, min_value=5)
 
         if not resource or not deployment:
             raise ValueError("Azure OpenAI requires both 'resource_endpoint' and 'deployment' in PARMA Settings.")
@@ -129,67 +145,55 @@ class AzureOpenAIProvider(BaseProvider):
                     "content": "Current Fusion context (JSON):\n" + json.dumps(context, ensure_ascii=False),
                 }
             )
+
+        encoded_img = encode_image_base64(image_path)
         for idx, msg in enumerate(messages):
             role = msg.get("role", "user")
             content = str(msg.get("content", ""))
             is_last_user = idx == len(messages) - 1 and role == "user"
-            if is_last_user and image_path:
-                img_file = Path(image_path)
-                if img_file.exists() and img_file.is_file():
-                    encoded = base64.b64encode(img_file.read_bytes()).decode("ascii")
-                    api_messages.append(
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": content},
-                                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
-                            ],
-                        }
-                    )
-                    continue
+            if is_last_user and encoded_img:
+                api_messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": content},
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded_img}"}},
+                        ],
+                    }
+                )
+                continue
             api_messages.append({"role": role, "content": content})
 
         body = {"messages": api_messages, "temperature": 0.2}
+        # Azure OpenAI authenticates using the 'api-key' header rather than Bearer auth.
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "api-key": api_key,
-            "User-Agent": "PARMA-Fusion-AddIn/0.1",
+            "User-Agent": build_user_agent(),
         }
-        req = urllib.request.Request(
+
+        parsed, status_code = http_json_request(
+            self._urlopen,
             endpoint,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers=headers,
             method="POST",
+            body=body,
+            timeout=timeout,
+            provider_label="Azure OpenAI",
         )
-
-        try:
-            with self._urlopen(req, timeout=timeout) as resp:
-                raw_bytes = resp.read()
-                status_code = getattr(resp, "status", 200)
-        except urllib.error.HTTPError as exc:
-            err_body = ""
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:400]
-            except Exception:
-                pass
-            raise RuntimeError(f"Azure OpenAI returned HTTP {exc.code}: {err_body or exc.reason}") from None
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Could not reach Azure OpenAI endpoint: {exc.reason}") from None
-        except TimeoutError:
-            raise RuntimeError(f"Azure OpenAI request timed out after {timeout} seconds.") from None
-
-        try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Azure OpenAI returned invalid JSON: {exc}") from None
 
         choices = parsed.get("choices") or []
         if not choices:
             raise RuntimeError("Azure OpenAI response did not contain any choices.")
 
         raw_content = choices[0].get("message", {}).get("content", "")
-        reply, plan = extract_plan_from_response(str(raw_content))
+        if isinstance(raw_content, list):
+            # Support structured content arrays if returned by newer Azure deployments.
+            raw_content = "\n".join(
+                str(part.get("text", "")) for part in raw_content if isinstance(part, dict)
+            )
+        reply, plan = extract_plan_from_response(str(raw_content or ""))
         return {
             "reply": reply,
             "plan": plan,

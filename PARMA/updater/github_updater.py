@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import socket
 import tempfile
 import time
 import urllib.error
@@ -25,9 +27,12 @@ from urllib.parse import urlparse
 from ..core.config_store import ConfigStore
 from ..core.version import REPO_SLUG, VERSION
 
+# Minimum interval (24 hours) between automatic GitHub API checks unless forced.
 CACHE_TTL_SECONDS = 24 * 60 * 60
 GITHUB_API_BASE = "https://api.github.com"
+ALLOWED_RELEASE_HOSTS = frozenset({"github.com", "www.github.com"})
 
+# URL fragments that point to mutable branch archives instead of immutable tagged releases.
 MUTABLE_BRANCH_PATTERNS = (
     "/archive/refs/heads/",
     "/zipball/",
@@ -52,10 +57,16 @@ def is_newer_version(latest: str, current: str = VERSION) -> bool:
 
 
 def validate_release_asset_url(url: str) -> None:
-    """Refuse non-HTTPS URLs or mutable branch downloads (e.g. main.zip)."""
+    """Refuse non-HTTPS URLs, non-GitHub hosts, or mutable branch downloads (e.g. main.zip)."""
     parsed = urlparse(url)
     if parsed.scheme != "https":
         raise ValueError(f"Refused insecure update URL (must use https): {url}")
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in ALLOWED_RELEASE_HOSTS:
+        raise ValueError(
+            f"Refused untrusted update host '{hostname}'. "
+            "PARMA only downloads verified releases from github.com."
+        )
     lowered = url.lower()
     for forbidden in MUTABLE_BRANCH_PATTERNS:
         if forbidden in lowered:
@@ -80,7 +91,7 @@ def normalise_sha256_digest(digest: str) -> str:
 
 
 def compute_file_sha256(file_path: Path) -> str:
-    """Compute lowercase SHA-256 hex digest of a file on disk."""
+    """Compute lowercase SHA-256 hex digest of a file on disk using streaming reads."""
     hasher = hashlib.sha256()
     with Path(file_path).open("rb") as handle:
         for chunk in iter(lambda: handle.read(65536), b""):
@@ -99,6 +110,20 @@ def verify_sha256(file_path: Path, expected_digest: str) -> str:
     return actual
 
 
+def _is_within_directory(base_dir: Path, candidate: Path) -> bool:
+    """Return True only if candidate resolves inside base_dir (prevents Zip-Slip traversal)."""
+    base_resolved = base_dir.resolve()
+    cand_resolved = candidate.resolve()
+    if hasattr(cand_resolved, "is_relative_to"):
+        # Python 3.9+ safe path-component containment check.
+        return cand_resolved.is_relative_to(base_resolved)
+    # Fallback for older Python runtimes using os.path.commonpath.
+    try:
+        return os.path.commonpath([str(base_resolved), str(cand_resolved)]) == str(base_resolved)
+    except ValueError:
+        return False
+
+
 class GitHubUpdater:
     """Manual GitHub Releases checker and staged installer."""
 
@@ -115,7 +140,7 @@ class GitHubUpdater:
         self._now = now_fn or time.time
 
     def _select_addin_asset(self, assets: list) -> Optional[Dict[str, Any]]:
-        """Pick the standard PARMA-vX.Y.Z.zip asset (not the Bundle zip)."""
+        """Pick the standard PARMA-vX.Y.Z.zip asset (excluding the ApplicationPlugins Bundle zip)."""
         for asset in assets:
             if not isinstance(asset, dict):
                 continue
@@ -138,7 +163,7 @@ class GitHubUpdater:
         now = float(self._now())
         cache = self.config_store.load_update_cache()
 
-        # Respect any active rate-limit backoff window.
+        # Respect any active GitHub API rate-limit backoff window before hitting the network.
         retry_until = float(cache.get("retry_after_until", 0) or 0)
         if retry_until > now:
             wait_mins = max(1, int((retry_until - now + 59) // 60))
@@ -150,7 +175,7 @@ class GitHubUpdater:
                 "message": f"GitHub API rate limit active. Try again in about {wait_mins} minute(s).",
             }
 
-        # Serve 24-hour cached result if matching repo and not expired.
+        # Serve the 24-hour cached result if the repo slug matches and cache is fresh.
         checked_at = float(cache.get("checked_at", 0) or 0)
         if (
             not force
@@ -201,8 +226,22 @@ class GitHubUpdater:
                 "current_version": self.current_version,
                 "message": f"Could not connect to GitHub Releases: {exc.reason}",
             }
+        except (TimeoutError, socket.timeout):
+            return {
+                "ok": False,
+                "current_version": self.current_version,
+                "message": "GitHub Releases check timed out.",
+            }
 
-        release = json.loads(raw_data)
+        try:
+            release = json.loads(raw_data)
+        except json.JSONDecodeError as exc:
+            return {
+                "ok": False,
+                "current_version": self.current_version,
+                "message": f"GitHub Releases returned invalid JSON: {exc}",
+            }
+
         tag_name = str(release.get("tag_name", "")).strip()
         latest_version = tag_name.lstrip("vV")
         asset = self._select_addin_asset(release.get("assets", []))
@@ -247,6 +286,7 @@ class GitHubUpdater:
         return result
 
     def _compute_backoff(self, headers: Dict[str, str], now: float) -> float:
+        """Compute Unix timestamp until which GitHub API calls should back off."""
         retry_after = headers.get("retry-after")
         if retry_after and str(retry_after).isdigit():
             return now + int(retry_after)
@@ -267,7 +307,9 @@ class GitHubUpdater:
     ) -> Dict[str, Any]:
         """Download a tagged release zip, verify SHA-256, stage, backup, and swap.
 
-        Requires confirmed=True and NEVER touches ~/.parma/.
+        Requires confirmed=True and NEVER touches ~/.parma/. If copying the
+        staged files fails after moving the old folder aside, automatically
+        restores the backup so Fusion is never left with a missing add-in.
         """
         if not confirmed:
             return {
@@ -295,14 +337,15 @@ class GitHubUpdater:
             with self._urlopen(req, timeout=60) as resp:
                 zip_path.write_bytes(resp.read())
 
+            # Verify cryptographic integrity before extracting any archive bytes.
             verified_hash = verify_sha256(zip_path, expected_digest)
 
             stage_dir = tmp_root / "staged"
             stage_dir.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(zip_path, "r") as zf:
                 for member in zf.infolist():
-                    member_path = (stage_dir / member.filename).resolve()
-                    if not str(member_path).startswith(str(stage_dir.resolve())):
+                    member_path = stage_dir / member.filename
+                    if not _is_within_directory(stage_dir, member_path):
                         raise ValueError(f"Unsafe zip path traversal detected: {member.filename}")
                 zf.extractall(stage_dir)
 
@@ -318,7 +361,15 @@ class GitHubUpdater:
                 backup_path = target_dir.parent / f"{target_dir.name}.backup_{stamp}"
                 shutil.move(str(target_dir), str(backup_path))
 
-            shutil.copytree(staged_parma, target_dir)
+            try:
+                shutil.copytree(staged_parma, target_dir)
+            except Exception:
+                # Roll back the backup if installation failed partway through.
+                if target_dir.exists():
+                    shutil.rmtree(target_dir, ignore_errors=True)
+                if backup_path is not None and backup_path.exists():
+                    shutil.move(str(backup_path), str(target_dir))
+                raise
 
         return {
             "ok": True,

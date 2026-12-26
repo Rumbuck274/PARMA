@@ -1,4 +1,4 @@
-"""Abstract BaseProvider contract, shared system prompt, and dynamic adapter loader.
+"""Abstract BaseProvider contract, shared HTTP helpers, system prompt, and adapter loader.
 
 PARMA discovers built-in providers from PARMA/providers/ AND user-defined
 adapters from ~/.parma/providers/ via importlib so pulling GitHub updates never
@@ -7,13 +7,22 @@ overwrites user API keys or custom provider scripts.
 
 from __future__ import annotations
 
+import base64
 import importlib
 import importlib.util
 import inspect
+import json
+import socket
+import urllib.error
+import urllib.request
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from PARMA.core.version import VERSION
+
+# Shared system prompt instructing every LLM provider to communicate in metric
+# Australian English and return structured, allowlisted JSON plans (never raw Python).
 SYSTEM_PROMPT_TEMPLATE = """You are PARMA (Parametric AI Review and Modelling Assistant), a pragmatic,
 detail-oriented parametric CAD coworker inside Autodesk Fusion.
 
@@ -125,6 +134,75 @@ UNSUITABLE_MODEL_SUBSTRINGS = (
 )
 
 
+def build_user_agent() -> str:
+    """Return a consistent, versioned User-Agent header for all outbound HTTP requests."""
+    return f"PARMA-Fusion-AddIn/{VERSION}"
+
+
+def safe_int(value: Any, default: int, min_value: int = 1, max_value: Optional[int] = None) -> int:
+    """Safely parse a numeric config setting (handling blank or float strings) with bounds."""
+    try:
+        parsed = int(float(value)) if value not in (None, "") else int(default)
+    except (TypeError, ValueError):
+        parsed = int(default)
+    if parsed < min_value:
+        parsed = min_value
+    if max_value is not None and parsed > max_value:
+        parsed = max_value
+    return parsed
+
+
+def encode_image_base64(image_path: Optional[str]) -> Optional[str]:
+    """Read an image file from disk and return its ASCII base64 string, or None if missing."""
+    if not image_path:
+        return None
+    img_file = Path(image_path)
+    if not (img_file.exists() and img_file.is_file()):
+        return None
+    return base64.b64encode(img_file.read_bytes()).decode("ascii")
+
+
+def http_json_request(
+    urlopen_fn: Callable[..., Any],
+    url: str,
+    headers: Dict[str, str],
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    timeout: int = 60,
+    provider_label: str = "Provider",
+) -> Tuple[Any, int]:
+    """Perform a pure-stdlib JSON HTTP request and return (parsed_json, status_code).
+
+    Normalises HTTPError, URLError, socket/TimeoutError (supporting Python 3.9+ in Fusion),
+    and JSONDecodeError into clean RuntimeError messages without leaking API keys.
+    """
+    payload_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=payload_bytes, headers=headers, method=method)
+
+    try:
+        with urlopen_fn(req, timeout=timeout) as resp:
+            raw_bytes = resp.read()
+            status_code = getattr(resp, "status", 200)
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")[:400]
+        except Exception:
+            pass
+        raise RuntimeError(f"{provider_label} returned HTTP {exc.code}: {err_body or exc.reason}") from None
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not reach {provider_label} endpoint '{url}': {exc.reason}") from None
+    except (TimeoutError, socket.timeout):
+        raise RuntimeError(f"{provider_label} request timed out after {timeout} seconds.") from None
+
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"{provider_label} returned invalid JSON: {exc}") from None
+
+    return parsed, int(status_code)
+
+
 def is_cad_suitable_model(model_id: str, metadata: Optional[Dict[str, Any]] = None) -> bool:
     """Return True if a model is a text/multimodal chat LLM suitable for CAD modelling.
 
@@ -181,7 +259,7 @@ def filter_cad_models(
         label = str(entry.get("label") or mid).strip()
         suitable.append({"id": mid, "label": label})
 
-    # Keep the preferred default model at the top if present, otherwise sort cleanly.
+    # Keep the preferred default model at index 0 if present, then sort alphabetically.
     suitable.sort(key=lambda m: (0 if preferred_default and m["id"] == preferred_default else 1, m["id"].lower()))
     filtered_out = max(0, total_fetched - len(suitable))
     return {
@@ -237,6 +315,7 @@ class BaseProvider(ABC):
 
 
 def _extract_provider_classes(module: Any) -> List[type]:
+    """Find all concrete BaseProvider subclasses defined in a loaded module."""
     found: List[type] = []
     for _, obj in inspect.getmembers(module, inspect.isclass):
         if issubclass(obj, BaseProvider) and obj is not BaseProvider and not inspect.isabstract(obj):
@@ -246,6 +325,7 @@ def _extract_provider_classes(module: Any) -> List[type]:
 
 
 def _load_module_from_path(py_path: Path, module_name: str) -> Any:
+    """Dynamically import a standalone Python file using importlib."""
     spec = importlib.util.spec_from_file_location(module_name, str(py_path))
     if spec is None or spec.loader is None:
         return None
@@ -272,7 +352,7 @@ def discover_providers(
 
     skip_files = {"__init__.py", "base.py", "template_provider.py"}
 
-    # 1. Load built-in providers.
+    # 1. Load built-in providers shipped inside PARMA/providers/.
     default_builtin_dir = Path(__file__).resolve().parent
     if b_dir.exists():
         for py_file in sorted(b_dir.glob("*.py")):
@@ -291,7 +371,7 @@ def discover_providers(
             except Exception as exc:
                 warnings.append(f"Failed to load built-in provider '{py_file.name}': {exc}")
 
-    # 2. Load user-defined providers from ~/.parma/providers/.
+    # 2. Load user-defined providers from ~/.parma/providers/ (isolated from errors).
     if u_dir.exists():
         for py_file in sorted(u_dir.glob("*.py")):
             if py_file.name.startswith("_"):

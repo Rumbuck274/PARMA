@@ -17,6 +17,8 @@ from typing import Any, Dict, List, Optional
 
 from .version import REPO_SLUG
 
+# Seeded into ~/.parma/config.json on first run; defaults to a local Ollama
+# OpenAI-compatible server so PARMA requires no cloud key out of the box.
 DEFAULT_CONFIG: Dict[str, Any] = {
     "active_provider": "openai_compatible",
     "repo_slug": REPO_SLUG,
@@ -32,6 +34,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
 }
 
+# Editable metric engineering clearances seeded into ~/.parma/presets.json.
 DEFAULT_METRIC_PRESETS: List[Dict[str, Any]] = [
     {
         "name": "slip_fit_clearance",
@@ -98,6 +101,8 @@ DEFAULT_METRIC_PRESETS: List[Dict[str, Any]] = [
     },
 ]
 
+# Substrings in provider config field names that indicate a secret value
+# (used to mask values before sending config to the HTML palette UI).
 SECRET_FIELD_MARKERS = ("key", "secret", "token", "password", "auth")
 
 
@@ -108,11 +113,13 @@ def mask_secret(value: Optional[str]) -> str:
     cleaned = str(value).strip()
     if len(cleaned) <= 4:
         return "****"
+    # Keep only the final 4 characters so users can recognise which key is saved.
     return "****" + cleaned[-4:]
 
 
 def _is_secret_key(key: str) -> bool:
-    lowered = key.lower()
+    """Return True if a config dictionary key name represents a credential."""
+    lowered = str(key).lower()
     return any(marker in lowered for marker in SECRET_FIELD_MARKERS)
 
 
@@ -127,28 +134,32 @@ class ConfigStore:
         self.providers_dir = self.base_dir / "providers"
 
     def ensure_dirs(self) -> None:
-        """Create ~/.parma and ~/.parma/providers if they do not exist."""
+        """Create ~/.parma and ~/.parma/providers with owner-only permissions on POSIX."""
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.providers_dir.mkdir(parents=True, exist_ok=True)
         if os.name == "posix":
             try:
+                # Restrict ~/.parma to owner read/write/execute (0700) on macOS/Linux.
                 os.chmod(self.base_dir, 0o700)
             except OSError:
                 pass
 
     def _atomic_write_json(self, path: Path, data: Any, restrictive: bool = False) -> None:
+        """Write JSON via a sibling temp file + os.replace so crashes never corrupt files."""
         self.ensure_dirs()
         fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".parma_tmp_", suffix=".json")
         tmp_path = Path(tmp_name)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=2, ensure_ascii=False)
-                handle.write("\n")
+            # Set restrictive permissions before writing secrets when requested.
             if restrictive and os.name == "posix":
                 try:
                     os.chmod(tmp_path, 0o600)
                 except OSError:
                     pass
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2, ensure_ascii=False)
+                handle.write("\n")
+            # Atomic rename guarantees readers see either the old or new complete file.
             os.replace(tmp_path, path)
             if restrictive and os.name == "posix":
                 try:
@@ -156,6 +167,7 @@ class ConfigStore:
                 except OSError:
                     pass
         except Exception:
+            # Clean up any leftover temp file if serialisation or replacement failed.
             if tmp_path.exists():
                 try:
                     tmp_path.unlink()
@@ -177,6 +189,7 @@ class ConfigStore:
         except (OSError, json.JSONDecodeError):
             loaded = {}
 
+        # Merge loaded values on top of DEFAULT_CONFIG so newly added keys always exist.
         merged = copy.deepcopy(DEFAULT_CONFIG)
         if isinstance(loaded, dict):
             for key, value in loaded.items():
@@ -191,14 +204,15 @@ class ConfigStore:
         return merged
 
     def save_config(self, config: Dict[str, Any]) -> None:
-        """Persist local configuration with restrictive file permissions."""
+        """Persist local configuration with owner-only (0600) file permissions on POSIX."""
         self._atomic_write_json(self.config_path, config, restrictive=True)
 
     def get_provider_config(self, provider_id: str) -> Dict[str, Any]:
-        """Return the raw local configuration dictionary for a specific provider."""
+        """Return a deep copy of the raw local configuration for a specific provider."""
         cfg = self.load_config()
         providers = cfg.get("providers", {})
-        return copy.deepcopy(providers.get(provider_id, {}))
+        entry = providers.get(provider_id, {})
+        return copy.deepcopy(entry) if isinstance(entry, dict) else {}
 
     def update_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
         """Merge user settings updates while preserving existing masked secrets.
@@ -209,17 +223,23 @@ class ConfigStore:
         cfg = self.load_config()
         clear_secrets = set(updates.get("clear_secrets", []) or [])
 
+        # Update allowlisted top-level preferences.
         for top_key in ("active_provider", "repo_slug", "review_only_default", "include_summary_default"):
             if top_key in updates:
                 cfg[top_key] = updates[top_key]
 
+        # Merge per-provider settings without clobbering untouched providers or masked keys.
         provider_updates = updates.get("providers", {})
         if isinstance(provider_updates, dict):
-            cfg.setdefault("providers", {})
+            if not isinstance(cfg.get("providers"), dict):
+                cfg["providers"] = {}
             for pid, pcfg in provider_updates.items():
                 if not isinstance(pcfg, dict):
                     continue
-                existing = cfg["providers"].setdefault(pid, {})
+                existing = cfg["providers"].get(pid)
+                if not isinstance(existing, dict):
+                    existing = {}
+                    cfg["providers"][pid] = existing
                 for field_key, field_val in pcfg.items():
                     clear_token = f"{pid}.{field_key}"
                     if _is_secret_key(field_key):
@@ -239,12 +259,13 @@ class ConfigStore:
         cfg = self.load_config()
         sanitised = copy.deepcopy(cfg)
         providers = sanitised.get("providers", {})
-        for pid, pcfg in providers.items():
-            if not isinstance(pcfg, dict):
-                continue
-            for key, value in list(pcfg.items()):
-                if _is_secret_key(key):
-                    pcfg[key] = mask_secret(str(value or ""))
+        if isinstance(providers, dict):
+            for pcfg in providers.values():
+                if not isinstance(pcfg, dict):
+                    continue
+                for key, value in list(pcfg.items()):
+                    if _is_secret_key(key):
+                        pcfg[key] = mask_secret(str(value or ""))
         return sanitised
 
     def load_presets(self) -> List[Dict[str, Any]]:

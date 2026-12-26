@@ -49,7 +49,7 @@ from ..core.exporter import (
     generate_standalone_script,
 )
 from ..core.notes import list_design_notes, save_design_note
-from ..core.plan_schema import PlanValidationError, validate_plan
+from ..core.plan_schema import PlanValidationError
 from ..core.preview import PreviewManager
 from ..core.version import VERSION
 from ..providers.base import SYSTEM_PROMPT_TEMPLATE, discover_providers
@@ -57,6 +57,8 @@ from ..updater.github_updater import GitHubUpdater
 
 PALETTE_ID = "PARMA_ChatPalette"
 PALETTE_TITLE = "PARMA Assistant"
+# Cap in-memory chat history so long sessions do not grow unboundedly.
+MAX_STORED_MESSAGES = 50
 
 
 class ParmaPaletteController:
@@ -98,6 +100,7 @@ class ParmaPaletteController:
         )
 
     def _active_design(self) -> Any:
+        """Return the active Fusion parametric Design, or None if another workspace is open."""
         if self.app is None or adsk is None:
             return None
         return adsk.fusion.Design.cast(self.app.activeProduct)
@@ -130,12 +133,17 @@ class ParmaPaletteController:
         existing = self.ui.palettes.itemById(PALETTE_ID)
         if existing is not None:
             self.palette = existing
+            # Re-attach incomingFromHTML if we reconnected to a palette left from a prior run.
+            if not self._handlers:
+                self._attach_palette_handlers(existing)
             self.palette.isVisible = not self.palette.isVisible
             return
 
         html_path = (self.addin_dir / "ui" / "index.html").resolve()
         html_url = html_path.as_uri()
 
+        # Pass useNewWebBrowser=True so Fusion uses QtWebEngine (modern HTML5/JS/CSS)
+        # instead of the retired legacy browser control.
         palette = self.ui.palettes.add(
             PALETTE_ID,
             PALETTE_TITLE,
@@ -154,6 +162,7 @@ class ParmaPaletteController:
         self._attach_palette_handlers(palette)
 
     def _attach_palette_handlers(self, palette: Any) -> None:
+        """Attach the Fusion HTMLEventHandler that receives messages from index.html."""
         if adsk is None:
             return
 
@@ -164,7 +173,7 @@ class ParmaPaletteController:
                 super().__init__()
 
             def notify(self, args: Any) -> None:
-                # NEVER call palette.sendInfoToHTML synchronously here!
+                # NEVER call palette.sendInfoToHTML synchronously here — return via args.returnData!
                 try:
                     action = str(getattr(args, "action", "") or "")
                     raw_data = str(getattr(args, "data", "") or "{}")
@@ -176,10 +185,11 @@ class ParmaPaletteController:
 
         handler = _IncomingHandler()
         palette.incomingFromHTML.add(handler)
+        # Retain handler reference on self so Python GC does not destroy it.
         self._handlers.append(handler)
 
     def _push_to_ui(self, action: str, payload: Dict[str, Any]) -> None:
-        """Push an event from Fusion's main thread into the HTML palette."""
+        """Push an asynchronous event from Fusion's main thread into the HTML palette."""
         if self.palette is None:
             return
         try:
@@ -207,13 +217,20 @@ class ParmaPaletteController:
         else:
             self._push_to_ui(event_type, payload)
 
+    def _append_message(self, role: str, content: str) -> None:
+        """Append a chat turn and trim history to MAX_STORED_MESSAGES."""
+        self._messages.append({"role": role, "content": content})
+        if len(self._messages) > MAX_STORED_MESSAGES:
+            self._messages = self._messages[-MAX_STORED_MESSAGES:]
+
     def _on_ai_reply(self, payload: Dict[str, Any]) -> None:
+        """Validate any AI-proposed plan on the main thread and push the reply to index.html."""
         reply_text = str(payload.get("reply", "")).strip()
         raw_plan = payload.get("plan")
         review_only = bool(payload.get("review_only", False))
 
         if reply_text:
-            self._messages.append({"role": "assistant", "content": reply_text})
+            self._append_message("assistant", reply_text)
 
         staged_plan = None
         validation_errors: List[str] = []
@@ -235,6 +252,7 @@ class ParmaPaletteController:
         )
 
     def _build_initial_state(self) -> Dict[str, Any]:
+        """Build the sanitised bootstrap payload sent to index.html on init."""
         cfg = self.config_store.get_sanitised_config()
         presets = self.config_store.load_presets()
         providers_list = [p.describe() for p in self._providers.values()]
@@ -406,6 +424,7 @@ class ParmaPaletteController:
         return {"ok": False, "error": f"Unknown palette action: '{action}'."}
 
     def _start_ai_turn(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Collect optional CAD context on the main thread, then dispatch the HTTP call in a worker."""
         prompt = str(payload.get("prompt", "")).strip()
         if not prompt:
             return {"ok": False, "error": "Enter a message before sending."}
@@ -420,6 +439,7 @@ class ParmaPaletteController:
         include_summary = bool(payload.get("include_summary", False))
         attach_screenshot = bool(payload.get("attach_screenshot", False))
 
+        # Read Fusion API state here on the main thread before spawning the worker thread.
         context: Dict[str, Any] = {
             "review_only": review_only,
             "selection": list(self._captured_selection),
@@ -435,10 +455,15 @@ class ParmaPaletteController:
                     "error": f"Provider '{provider.name}' does not support vision screenshots.",
                 }
             shot = capture_viewport_screenshot(self.app)
-            if shot.get("ok"):
-                image_path = shot["path"]
+            if not shot.get("ok"):
+                return {
+                    "ok": False,
+                    "error": shot.get("message", "Could not capture Fusion viewport screenshot."),
+                }
+            image_path = shot["path"]
 
-        self._messages.append({"role": "user", "content": prompt})
+        self._append_message("user", prompt)
+        # Send only the most recent 12 turns to keep token usage predictable.
         messages_snapshot = list(self._messages[-12:])
         provider_cfg = self.config_store.get_provider_config(provider_id)
 
@@ -461,6 +486,7 @@ class ParmaPaletteController:
                 res["review_only"] = review_only
                 return res
             finally:
+                # Always remove temporary viewport screenshots after the AI request completes.
                 if image_path and os.path.exists(image_path):
                     try:
                         os.remove(image_path)
@@ -471,12 +497,15 @@ class ParmaPaletteController:
         return {"ok": True, "queued": True, "message": "Sent request to AI provider..."}
 
     def _start_fetch_models(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Fetch CAD-suitable models for the selected provider in a background thread."""
         cfg = self.config_store.load_config()
         provider_id = str(payload.get("provider_id") or cfg.get("active_provider") or "openai_compatible")
         provider = self._providers.get(provider_id)
         if provider is None:
             return {"ok": False, "error": f"AI provider '{provider_id}' is not loaded."}
 
+        # Merge unsaved Settings dialog edits (skipping masked '****' placeholders)
+        # so users can fetch available models immediately after pasting a new key.
         merged_cfg = self.config_store.get_provider_config(provider_id)
         draft = payload.get("draft_config") or {}
         if isinstance(draft, dict):
@@ -498,6 +527,7 @@ class ParmaPaletteController:
         return {"ok": True, "queued": True, "message": f"Fetching CAD-suitable models for {provider.name}..."}
 
     def _handle_export(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Dispatch STL, STEP, or runtime-guarded DXF exports into ~/PARMA_Exports."""
         fmt = str(payload.get("format", "stl")).lower()
         design = self._active_design()
         default_dir = Path.home() / "PARMA_Exports"

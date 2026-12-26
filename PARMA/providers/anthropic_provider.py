@@ -6,15 +6,22 @@ and supports opt-in viewport screenshots via native base64 image blocks.
 
 from __future__ import annotations
 
-import base64
 import json
-import urllib.error
 import urllib.request
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from PARMA.core.plan_schema import extract_plan_from_response
-from PARMA.providers.base import BaseProvider, filter_cad_models
+from PARMA.providers.base import (
+    BaseProvider,
+    build_user_agent,
+    encode_image_base64,
+    filter_cad_models,
+    http_json_request,
+    safe_int,
+)
+
+# Anthropic API version header required by /v1/messages and /v1/models.
+ANTHROPIC_API_VERSION = "2023-06-01"
 
 
 class AnthropicProvider(BaseProvider):
@@ -77,18 +84,27 @@ class AnthropicProvider(BaseProvider):
             }
 
         endpoint = str(config.get("endpoint_url") or "https://api.anthropic.com/v1/messages").strip().rstrip("/")
-        models_url = endpoint[: -len("/messages")] + "/models" if endpoint.endswith("/messages") else "https://api.anthropic.com/v1/models"
+        models_url = (
+            endpoint[: -len("/messages")] + "/models"
+            if endpoint.endswith("/messages")
+            else "https://api.anthropic.com/v1/models"
+        )
         headers = {
             "Accept": "application/json",
             "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-            "User-Agent": "PARMA-Fusion-AddIn/0.1",
+            "anthropic-version": ANTHROPIC_API_VERSION,
+            "User-Agent": build_user_agent(),
         }
-        req = urllib.request.Request(models_url, headers=headers, method="GET")
         try:
-            with self._urlopen(req, timeout=20) as resp:
-                parsed = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
+            parsed, _ = http_json_request(
+                self._urlopen,
+                models_url,
+                headers=headers,
+                method="GET",
+                timeout=20,
+                provider_label="Anthropic",
+            )
+        except RuntimeError as exc:
             return {
                 "ok": False,
                 "models": [],
@@ -116,48 +132,48 @@ class AnthropicProvider(BaseProvider):
         config: Dict[str, Any],
         image_path: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Send one turn to Anthropic /v1/messages with optional base64 PNG viewport image."""
         endpoint = str(config.get("endpoint_url") or "https://api.anthropic.com/v1/messages").strip()
         api_key = str(config.get("api_key") or "").strip()
         if not api_key:
             raise ValueError("An Anthropic API key is required in PARMA Settings.")
 
         model = str(config.get("model") or "claude-sonnet-4-20250514").strip()
-        max_tokens = max(256, int(config.get("max_tokens") or 4096))
-        timeout = max(5, int(config.get("timeout_seconds") or 60))
+        max_tokens = safe_int(config.get("max_tokens"), default=4096, min_value=256)
+        timeout = safe_int(config.get("timeout_seconds"), default=60, min_value=5)
 
         full_system = system_prompt
         if context:
             full_system += "\n\nCurrent Fusion context (JSON):\n" + json.dumps(context, ensure_ascii=False)
 
+        encoded_img = encode_image_base64(image_path)
         api_messages: List[Dict[str, Any]] = []
         for idx, msg in enumerate(messages):
             role = "assistant" if msg.get("role") == "assistant" else "user"
             text = str(msg.get("content", ""))
             is_last_user = idx == len(messages) - 1 and role == "user"
 
-            if is_last_user and image_path:
-                img_file = Path(image_path)
-                if img_file.exists() and img_file.is_file():
-                    encoded = base64.b64encode(img_file.read_bytes()).decode("ascii")
-                    api_messages.append(
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "image",
-                                    "source": {
-                                        "type": "base64",
-                                        "media_type": "image/png",
-                                        "data": encoded,
-                                    },
-                                },
-                                {"type": "text", "text": text},
-                            ],
-                        }
-                    )
-                    continue
+            if is_last_user and encoded_img:
+                content_val: Any = [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": encoded_img,
+                        },
+                    },
+                    {"type": "text", "text": text},
+                ]
+            else:
+                content_val = text
 
-            api_messages.append({"role": role, "content": text})
+            # Anthropic requires strictly alternating user/assistant turns; merge consecutive
+            # same-role text messages so retries after a failed turn never trigger HTTP 400.
+            if api_messages and api_messages[-1]["role"] == role and isinstance(api_messages[-1]["content"], str) and isinstance(content_val, str):
+                api_messages[-1]["content"] += "\n\n" + content_val
+            else:
+                api_messages.append({"role": role, "content": content_val})
 
         body = {
             "model": model,
@@ -170,36 +186,19 @@ class AnthropicProvider(BaseProvider):
             "Content-Type": "application/json",
             "Accept": "application/json",
             "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-            "User-Agent": "PARMA-Fusion-AddIn/0.1",
+            "anthropic-version": ANTHROPIC_API_VERSION,
+            "User-Agent": build_user_agent(),
         }
-        req = urllib.request.Request(
+
+        parsed, status_code = http_json_request(
+            self._urlopen,
             endpoint,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers=headers,
             method="POST",
+            body=body,
+            timeout=timeout,
+            provider_label="Anthropic",
         )
-
-        try:
-            with self._urlopen(req, timeout=timeout) as resp:
-                raw_bytes = resp.read()
-                status_code = getattr(resp, "status", 200)
-        except urllib.error.HTTPError as exc:
-            err_body = ""
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:400]
-            except Exception:
-                pass
-            raise RuntimeError(f"Anthropic returned HTTP {exc.code}: {err_body or exc.reason}") from None
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Could not reach Anthropic endpoint: {exc.reason}") from None
-        except TimeoutError:
-            raise RuntimeError(f"Anthropic request timed out after {timeout} seconds.") from None
-
-        try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Anthropic returned invalid JSON: {exc}") from None
 
         blocks = parsed.get("content") or []
         text_parts = [

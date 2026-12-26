@@ -22,10 +22,12 @@ from .plan_schema import plan_has_mutations, validate_plan
 
 
 def _adsk_module(adsk_override: Any = None) -> Any:
+    """Return the injected mock adsk module during tests, or the live Fusion module."""
     return adsk_override if adsk_override is not None else adsk
 
 
 def _clean_label(raw: str, fallback: str = "Feature") -> str:
+    """Sanitise a human-readable title into a concise Fusion feature/group name."""
     cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", (raw or "").strip()).strip("_")
     return cleaned[:48] if cleaned else fallback
 
@@ -41,6 +43,8 @@ def check_parametric_design(design: Any, adsk_mod: Any = None) -> Dict[str, Any]
         if mod is not None and hasattr(mod, "fusion")
         else 1
     )
+    # Never flip design.designType programmatically because doing so can alter
+    # or discard an existing Direct Modelling document unexpectedly.
     if getattr(design, "designType", None) != parametric_enum:
         return {
             "ok": False,
@@ -59,6 +63,7 @@ def inspect_feature_health(feature: Any, adsk_mod: Any = None) -> Dict[str, Any]
     state = getattr(feature, "healthState", None)
     message = str(getattr(feature, "errorOrWarningMessage", "") or "").strip()
 
+    # Default numeric values match Fusion's FeatureHealthStates enum for unit-test mocks.
     healthy_val = 0
     warning_val = 1
     error_val = 2
@@ -95,14 +100,22 @@ def timeline_step_back(design: Any, steps: int = 1, prune: bool = False) -> Dict
     timeline = design.timeline
     before = int(getattr(timeline, "markerPosition", 0))
     if before <= 0:
-        return {"ok": True, "marker_before": before, "marker_after": before, "pruned": False, "message": "Timeline is already at the beginning."}
+        return {
+            "ok": True,
+            "marker_before": before,
+            "marker_after": before,
+            "pruned": False,
+            "message": "Timeline is already at the beginning.",
+        }
 
-    target = max(0, before - max(1, int(steps)))
-    if steps == 1 and hasattr(timeline, "moveToPreviousStep"):
+    step_count = max(1, int(steps))
+    target = max(0, before - step_count)
+    if step_count == 1 and hasattr(timeline, "moveToPreviousStep"):
         timeline.moveToPreviousStep()
     else:
         timeline.markerPosition = target
 
+    # Only delete features after the marker when the caller explicitly passes prune=True.
     pruned = False
     if prune and hasattr(timeline, "deleteAllAfterMarker"):
         timeline.deleteAllAfterMarker()
@@ -130,8 +143,9 @@ def timeline_step_forward(design: Any, steps: int = 1) -> Dict[str, Any]:
     timeline = design.timeline
     before = int(getattr(timeline, "markerPosition", 0))
     total = int(getattr(timeline, "count", before))
-    target = min(total, before + max(1, int(steps)))
-    if steps == 1 and hasattr(timeline, "moveToNextStep"):
+    step_count = max(1, int(steps))
+    target = min(total, before + step_count)
+    if step_count == 1 and hasattr(timeline, "moveToNextStep"):
         timeline.moveToNextStep()
     else:
         timeline.markerPosition = target
@@ -151,10 +165,20 @@ def trigger_native_undo(ui: Any) -> Dict[str, Any]:
     honestly report status='issued' and verified=False.
     """
     if ui is None or not hasattr(ui, "commandDefinitions"):
-        return {"status": "unavailable", "verified": False, "command": "UndoCommand", "message": "Fusion UI is unavailable."}
+        return {
+            "status": "unavailable",
+            "verified": False,
+            "command": "UndoCommand",
+            "message": "Fusion UI is unavailable.",
+        }
     cmd = ui.commandDefinitions.itemById("UndoCommand")
     if cmd is None:
-        return {"status": "unavailable", "verified": False, "command": "UndoCommand", "message": "UndoCommand was not found."}
+        return {
+            "status": "unavailable",
+            "verified": False,
+            "command": "UndoCommand",
+            "message": "UndoCommand was not found.",
+        }
     cmd.execute()
     return {
         "status": "issued",
@@ -167,10 +191,20 @@ def trigger_native_undo(ui: Any) -> Dict[str, Any]:
 def trigger_native_redo(ui: Any) -> Dict[str, Any]:
     """Trigger Fusion's native RedoCommand asynchronously."""
     if ui is None or not hasattr(ui, "commandDefinitions"):
-        return {"status": "unavailable", "verified": False, "command": "RedoCommand", "message": "Fusion UI is unavailable."}
+        return {
+            "status": "unavailable",
+            "verified": False,
+            "command": "RedoCommand",
+            "message": "Fusion UI is unavailable.",
+        }
     cmd = ui.commandDefinitions.itemById("RedoCommand")
     if cmd is None:
-        return {"status": "unavailable", "verified": False, "command": "RedoCommand", "message": "RedoCommand was not found."}
+        return {
+            "status": "unavailable",
+            "verified": False,
+            "command": "RedoCommand",
+            "message": "RedoCommand was not found.",
+        }
     cmd.execute()
     return {
         "status": "issued",
@@ -231,6 +265,7 @@ class ParametricBuilder:
         self._step_results = []
 
     def _begin_turn_if_needed(self, design: Any) -> None:
+        """Record the starting timeline marker position once per approved plan turn."""
         if self._turn_start_marker is None:
             self.turn_counter += 1
             self._turn_prefix = f"PARMA_{self.turn_counter:02d}"
@@ -238,6 +273,7 @@ class ParametricBuilder:
             self._turn_start_marker = int(getattr(timeline, "markerPosition", 0)) if timeline is not None else 0
 
     def _finalise_timeline_group(self, design: Any) -> Optional[str]:
+        """Collapse all features created during this turn into one named TimelineGroup."""
         if self._active_plan is None or self._turn_start_marker is None:
             return None
         timeline = getattr(design, "timeline", None)
@@ -246,16 +282,22 @@ class ParametricBuilder:
 
         start_index = self._turn_start_marker
         end_index = int(getattr(timeline, "markerPosition", start_index))
-        if end_index > start_index:
-            group = timeline.timelineGroups.add(start_index, end_index - 1)
-            group_name = f"{self._turn_prefix}_{_clean_label(self._active_plan.get('title', 'Turn'))}"
-            group.name = group_name
-            self._turn_start_marker = None
-            return group_name
         self._turn_start_marker = None
+
+        # TimelineGroups.add expects inclusive (startIndex, endIndex) bounds.
+        if end_index > start_index:
+            try:
+                group = timeline.timelineGroups.add(start_index, end_index - 1)
+                group_name = f"{self._turn_prefix}_{_clean_label(self._active_plan.get('title', 'Turn'))}"
+                group.name = group_name
+                return group_name
+            except Exception:
+                # Grouping is a convenience; never fail a completed build if Fusion rejects grouping.
+                return None
         return None
 
     def _apply_plan_parameters(self, design: Any) -> List[Dict[str, Any]]:
+        """Apply top-level plan User Parameters once before the first CAD step executes."""
         if self._active_plan is None or self._parameters_applied:
             return []
         applied: List[Dict[str, Any]] = []
@@ -289,6 +331,8 @@ class ParametricBuilder:
                 "done": True,
                 "parameters_applied": param_results,
                 "timeline_group": group_name,
+                "next_step_index": self._next_step_index,
+                "total_steps": len(steps),
                 "message": "All plan steps have completed.",
             }
 
@@ -335,7 +379,7 @@ class ParametricBuilder:
         results: List[Dict[str, Any]] = []
         timeline_group = None
 
-        # Handle parameter-only plans cleanly.
+        # Handle parameter-only plans cleanly without entering the step loop.
         steps = self._active_plan.get("steps", [])
         if not steps:
             self._begin_turn_if_needed(design)
@@ -348,6 +392,7 @@ class ParametricBuilder:
                 "parameters_applied": param_results,
                 "results": [],
                 "timeline_group": timeline_group,
+                "next_step_index": 0,
                 "message": f"Updated {len(param_results)} User Parameter(s).",
             }
 
@@ -364,6 +409,7 @@ class ParametricBuilder:
                     "paused": True,
                     "results": results,
                     "timeline_group": timeline_group,
+                    "next_step_index": self._next_step_index,
                     "message": (
                         f"Paused on step {self._next_step_index} due to an error: "
                         f"{outcome.get('message', 'Unknown feature error')}"
@@ -376,10 +422,12 @@ class ParametricBuilder:
             "paused": False,
             "results": results,
             "timeline_group": timeline_group,
+            "next_step_index": self._next_step_index,
             "message": f"Applied all {len(results)} step(s) cleanly.",
         }
 
     def _execute_single_step(self, design: Any, step: Dict[str, Any]) -> Dict[str, Any]:
+        """Dispatch a single validated action and catch runtime CAD errors cleanly."""
         action = step["action"]
         params = step.get("params", {})
 
@@ -403,9 +451,15 @@ class ParametricBuilder:
         handler = dispatch.get(action)
         if handler is None:
             return {"ok": False, "action": action, "message": f"Unsupported action: {action}"}
-        return handler(design, params)
+        try:
+            return handler(design, params)
+        except Exception as exc:
+            # Convert unexpected Fusion RuntimeErrors or ValueErrors into structured step failures
+            # so apply_all pauses gracefully instead of leaving the builder state corrupted.
+            return {"ok": False, "action": action, "message": f"{action} failed: {exc}"}
 
     def _action_upsert_parameter(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Create or update a named User Parameter with a plain-English comment."""
         name = str(params["name"])
         expr = str(params["expression"])
         comment = str(params.get("comment", "PARMA parameter"))
@@ -439,6 +493,7 @@ class ParametricBuilder:
         }
 
     def _resolve_sketch(self, design: Any, sketch_ref: str) -> Any:
+        """Look up a sketch by unprefixed plan name, turn-prefixed name, or entityToken."""
         if sketch_ref in self._sketches:
             return self._sketches[sketch_ref]
         prefixed = f"{self._turn_prefix}_{_clean_label(sketch_ref, 'Sketch')}"
@@ -450,12 +505,16 @@ class ParametricBuilder:
             if found is not None:
                 return found
         if sketch_ref and hasattr(design, "findEntityByToken"):
-            by_token = design.findEntityByToken(sketch_ref)
-            if by_token:
-                return by_token[0]
+            try:
+                by_token = design.findEntityByToken(sketch_ref)
+                if by_token:
+                    return by_token[0]
+            except Exception:
+                pass
         raise ValueError(f"Sketch '{sketch_ref}' could not be found.")
 
     def _action_create_sketch(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Create a new sketch on XY, XZ, YZ, or a planar face referenced by entityToken."""
         root = design.rootComponent
         plane_spec = str(params.get("plane", "XY"))
         plane_entity = None
@@ -484,6 +543,7 @@ class ParametricBuilder:
         raw_name = str(params.get("name", "Sketch"))
         full_name = f"{self._turn_prefix}_{_clean_label(raw_name, 'Sketch')}"
         sketch.name = full_name
+        # Index under both the plan's short name and Fusion's prefixed name for later steps.
         self._sketches[raw_name] = sketch
         self._sketches[full_name] = sketch
         health = inspect_feature_health(sketch, self._adsk)
@@ -496,9 +556,11 @@ class ParametricBuilder:
         }
 
     def _action_sketch_rectangle_centred(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Draw a centre-point rectangle and link its width/height dimensions to expressions."""
         sketch = self._resolve_sketch(design, str(params["sketch"]))
         width_expr = str(params["width"])
         height_expr = str(params["height"])
+        # Fusion's sketch API always operates in centimetres internally (mm / 10.0).
         cx = float(params.get("centre_x_mm", 0.0)) / 10.0
         cy = float(params.get("centre_y_mm", 0.0)) / 10.0
 
@@ -509,6 +571,8 @@ class ParametricBuilder:
         top_line = lines.item(0)
         side_line = lines.item(1)
 
+        # Assign live parameter expressions to the sketch dimensions so editing User
+        # Parameters later dynamically resizes the rectangle.
         orientations = self._adsk.fusion.DimensionOrientations
         dim_w = sketch.sketchDimensions.addDistanceDimension(
             top_line.startSketchPoint,
@@ -536,8 +600,10 @@ class ParametricBuilder:
         }
 
     def _action_sketch_circle(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Draw a circle and link its diameter dimension to a named parameter or expression."""
         sketch = self._resolve_sketch(design, str(params["sketch"]))
         diameter_expr = str(params["diameter"])
+        # Convert mm centre coordinates to Fusion's internal cm units.
         cx = float(params.get("centre_x_mm", 0.0)) / 10.0
         cy = float(params.get("centre_y_mm", 0.0)) / 10.0
 
@@ -558,19 +624,28 @@ class ParametricBuilder:
         }
 
     def _action_sketch_line_loop(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Draw a closed polygon loop by chaining SketchPoint endpoints into a watertight profile."""
         sketch = self._resolve_sketch(design, str(params["sketch"]))
         points = params["points"]
         lines_api = sketch.sketchCurves.sketchLines
 
+        # Convert [x_mm, y_mm] coordinates into Fusion Point3D objects in centimetres.
         pts_3d = [
             self._adsk.core.Point3D.create(float(pt[0]) / 10.0, float(pt[1]) / 10.0, 0.0)
             for pt in points
         ]
         created_lines = []
-        for idx in range(len(pts_3d)):
-            p_start = pts_3d[idx]
-            p_end = pts_3d[(idx + 1) % len(pts_3d)]
-            created_lines.append(lines_api.addByTwoPoints(p_start, p_end))
+        # Chain consecutive lines using the previous line's endSketchPoint and close onto
+        # first_line.startSketchPoint so Fusion guarantees a closed, extrudable profile.
+        first_line = lines_api.addByTwoPoints(pts_3d[0], pts_3d[1])
+        created_lines.append(first_line)
+        prev_end = first_line.endSketchPoint
+        for pt in pts_3d[2:]:
+            seg = lines_api.addByTwoPoints(prev_end, pt)
+            created_lines.append(seg)
+            prev_end = seg.endSketchPoint
+        closing_seg = lines_api.addByTwoPoints(prev_end, first_line.startSketchPoint)
+        created_lines.append(closing_seg)
 
         return {
             "ok": True,
@@ -581,6 +656,7 @@ class ParametricBuilder:
         }
 
     def _action_add_distance_dimension(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Add a horizontal, vertical, or aligned sketch dimension linked to an expression."""
         sketch = self._resolve_sketch(design, str(params["sketch"]))
         expr = str(params["expression"])
         orientation_key = str(params.get("orientation", "aligned")).lower()
@@ -602,12 +678,23 @@ class ParametricBuilder:
                 p1, p2 = e1[0], e2[0]
         elif hasattr(sketch, "sketchCurves") and sketch.sketchCurves.sketchLines.count > 0:
             line_idx = int(params.get("line_index", 0))
+            line_count = int(sketch.sketchCurves.sketchLines.count)
+            if line_idx < 0 or line_idx >= line_count:
+                return {
+                    "ok": False,
+                    "action": "add_distance_dimension",
+                    "message": f"Line index {line_idx} is out of range for '{sketch.name}' ({line_count} line(s)).",
+                }
             line = sketch.sketchCurves.sketchLines.item(line_idx)
             p1 = line.startSketchPoint
             p2 = line.endSketchPoint
 
         if p1 is None or p2 is None:
-            return {"ok": False, "action": "add_distance_dimension", "message": "Could not resolve two points for distance dimension."}
+            return {
+                "ok": False,
+                "action": "add_distance_dimension",
+                "message": "Could not resolve two points for distance dimension.",
+            }
 
         dim = sketch.sketchDimensions.addDistanceDimension(
             p1,
@@ -625,11 +712,17 @@ class ParametricBuilder:
         }
 
     def _action_extrude_profile(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Extrude a closed sketch profile and preserve its live parameter expression link."""
         root = design.rootComponent
         sketch = self._resolve_sketch(design, str(params["sketch"]))
         profile_index = int(params.get("profile_index", 0))
-        if getattr(sketch.profiles, "count", 0) <= profile_index:
-            return {"ok": False, "action": "extrude_profile", "message": f"Profile index {profile_index} not found on '{sketch.name}'."}
+        profile_count = int(getattr(sketch.profiles, "count", 0))
+        if profile_index < 0 or profile_index >= profile_count:
+            return {
+                "ok": False,
+                "action": "extrude_profile",
+                "message": f"Profile index {profile_index} not found on '{sketch.name}' ({profile_count} profile(s)).",
+            }
 
         profile = sketch.profiles.item(profile_index)
         op_name = str(params.get("operation", "new_body")).lower()
@@ -646,16 +739,37 @@ class ParametricBuilder:
         symmetric = bool(params.get("symmetric", False))
         extrudes = root.features.extrudeFeatures
         ext_input = extrudes.createInput(profile, operation)
-        ext_input.setDistanceExtent(symmetric, self._adsk.core.ValueInput.createByString(distance_expr))
+        dist_val = self._adsk.core.ValueInput.createByString(distance_expr)
+
+        # Prefer Fusion's modern setSymmetricExtent / setOneSideExtent APIs over the
+        # retired setDistanceExtent method, falling back safely for older builds or mocks.
+        fusion_mod = self._adsk.fusion
+        if symmetric and hasattr(ext_input, "setSymmetricExtent"):
+            ext_input.setSymmetricExtent(dist_val, True)
+        elif (
+            not symmetric
+            and hasattr(ext_input, "setOneSideExtent")
+            and hasattr(fusion_mod, "DistanceExtentDefinition")
+            and hasattr(fusion_mod.DistanceExtentDefinition, "create")
+            and hasattr(fusion_mod, "ExtentDirections")
+        ):
+            extent_def = fusion_mod.DistanceExtentDefinition.create(dist_val)
+            ext_input.setOneSideExtent(extent_def, fusion_mod.ExtentDirections.PositiveExtentDirection)
+        else:
+            ext_input.setDistanceExtent(symmetric, dist_val)
 
         ext = extrudes.add(ext_input)
         raw_name = str(params.get("name", "Extrude"))
         ext.name = f"{self._turn_prefix}_{_clean_label(raw_name, 'Extrude')}"
 
-        # Explicitly cast extentOne and assign the live parameter expression so
+        # Explicitly cast extentOne and re-assign the live parameter expression so
         # Fusion keeps the parametric link instead of baking an evaluated number.
-        ext_def = self._adsk.fusion.DistanceExtentDefinition.cast(ext.extentOne)
-        if ext_def is not None:
+        ext_def = None
+        if symmetric and hasattr(fusion_mod, "SymmetricExtentDefinition"):
+            ext_def = fusion_mod.SymmetricExtentDefinition.cast(ext.extentOne)
+        if ext_def is None and hasattr(fusion_mod, "DistanceExtentDefinition"):
+            ext_def = fusion_mod.DistanceExtentDefinition.cast(ext.extentOne)
+        if ext_def is not None and getattr(ext_def, "distance", None) is not None:
             ext_def.distance.expression = distance_expr
 
         self._last_feature = ext
@@ -674,6 +788,7 @@ class ParametricBuilder:
         }
 
     def _collect_edges(self, design: Any, params: Dict[str, Any]) -> Any:
+        """Resolve edges from explicit entityTokens, or default to the last feature's bodies."""
         edges = self._adsk.core.ObjectCollection.create()
         tokens = params.get("edge_tokens") or []
         if tokens and hasattr(design, "findEntityByToken"):
@@ -689,19 +804,28 @@ class ParametricBuilder:
         return edges
 
     def _action_fillet_edges(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Apply a constant-radius fillet using edgeSetInputs (with legacy fallback)."""
         root = design.rootComponent
         edges = self._collect_edges(design, params)
         if getattr(edges, "count", 0) == 0:
-            return {"ok": False, "action": "fillet_edges", "message": "No edges were found to fillet. Select edges or pass edge_tokens."}
+            return {
+                "ok": False,
+                "action": "fillet_edges",
+                "message": "No edges were found to fillet. Select edges or pass edge_tokens.",
+            }
 
         radius_expr = str(params["radius"])
         fillets = root.features.filletFeatures
         fillet_input = fillets.createInput()
-        fillet_input.addConstantRadiusEdgeSet(
-            edges,
-            self._adsk.core.ValueInput.createByString(radius_expr),
-            True,
-        )
+        radius_val = self._adsk.core.ValueInput.createByString(radius_expr)
+
+        # FilletFeatureInput.addConstantRadiusEdgeSet was retired in Nov 2022 in favour
+        # of edgeSetInputs.addConstantRadiusEdgeSet; keep the old call as a fallback.
+        if hasattr(fillet_input, "edgeSetInputs"):
+            fillet_input.edgeSetInputs.addConstantRadiusEdgeSet(edges, radius_val, True)
+        else:
+            fillet_input.addConstantRadiusEdgeSet(edges, radius_val, True)
+
         fillet = fillets.add(fillet_input)
         fillet.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Fillet')), 'Fillet')}"
         self._last_feature = fillet
@@ -716,10 +840,15 @@ class ParametricBuilder:
         }
 
     def _action_chamfer_edges(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Apply an equal-distance chamfer using Fusion's modern createInput2 API."""
         root = design.rootComponent
         edges = self._collect_edges(design, params)
         if getattr(edges, "count", 0) == 0:
-            return {"ok": False, "action": "chamfer_edges", "message": "No edges were found to chamfer. Select edges or pass edge_tokens."}
+            return {
+                "ok": False,
+                "action": "chamfer_edges",
+                "message": "No edges were found to chamfer. Select edges or pass edge_tokens.",
+            }
 
         dist_expr = str(params["distance"])
         chamfers = root.features.chamferFeatures

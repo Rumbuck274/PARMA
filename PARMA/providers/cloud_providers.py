@@ -14,6 +14,7 @@ from PARMA.providers.openai_compatible import OpenAICompatibleProvider
 
 
 def _schema(endpoint: str, model: str, key_label: str = "API Key") -> List[Dict[str, Any]]:
+    """Build the standard 4-field Settings UI schema shared by cloud OpenAI-compatible APIs."""
     return [
         {"key": "endpoint_url", "label": "Endpoint URL", "type": "text", "secret": False, "default": endpoint},
         {"key": "api_key", "label": key_label, "type": "password", "secret": True, "default": ""},
@@ -94,6 +95,7 @@ class OpenRouterProvider(OpenAICompatibleProvider):
     config_schema = _schema(default_endpoint, default_model, "OpenRouter API Key")
 
     def extra_headers(self, config: Dict[str, Any]) -> Dict[str, str]:
+        """Include OpenRouter's recommended app-attribution headers."""
         return {
             "HTTP-Referer": "https://github.com/Rumbuck274/PARMA",
             "X-Title": "PARMA Fusion Add-In",

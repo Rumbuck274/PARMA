@@ -373,6 +373,68 @@ class TestBuilderWithMocks(unittest.TestCase):
         self.assertEqual(removed, 1)
         self.assertEqual(deleted, ["PARMA_PREVIEW_1"])
 
+    def test_standalone_script_with_booleans_and_nulls_is_valid_python(self) -> None:
+        import ast
+        import tempfile
+        from pathlib import Path
+        from PARMA.core.exporter import generate_standalone_script
+
+        plan = {
+            "title": "Symmetric Plate",
+            "summary": "Tests JSON true/false/null embedding.",
+            "parameters": [
+                {"name": "plate_t", "expression": "10 mm", "unit": "mm", "comment": "Thickness"}
+            ],
+            "steps": [
+                {"id": "s1", "action": "create_sketch", "params": {"name": "Base", "plane": "XY"}},
+                {
+                    "id": "s2",
+                    "action": "extrude_profile",
+                    "params": {"sketch": "Base", "distance": "plate_t", "symmetric": True, "taper": None},
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out = generate_standalone_script(plan, Path(tmp))
+            self.assertTrue(out["ok"])
+            src = Path(out["script_path"]).read_text(encoding="utf-8")
+            # Must parse cleanly as valid Python syntax with zero NameErrors for true/false/null.
+            ast.parse(src)
+            self.assertIn("json.loads(", src)
+
+    def test_fillet_prefers_modern_edge_set_inputs_api(self) -> None:
+        adsk_mod = _build_mock_adsk()
+        design = _build_mock_design(design_type=1)
+        recorded = []
+
+        edge_set_inputs = types.SimpleNamespace(
+            addConstantRadiusEdgeSet=lambda edges, radius, tangent: recorded.append(("modern", edges.count, radius.expression))
+        )
+        fillets_api = types.SimpleNamespace(
+            createInput=lambda: types.SimpleNamespace(edgeSetInputs=edge_set_inputs),
+            add=lambda inp: types.SimpleNamespace(name="Fillet", healthState=0, errorOrWarningMessage="", bodies=_FakeCollection()),
+        )
+        design.rootComponent.features.filletFeatures = fillets_api
+        design.findEntityByToken = lambda tok: [f"EDGE_{tok}"]
+
+        builder = ParametricBuilder(adsk_override=adsk_mod)
+        builder.load_plan(
+            {
+                "title": "Modern Fillet",
+                "parameters": [],
+                "steps": [
+                    {
+                        "id": "f1",
+                        "action": "fillet_edges",
+                        "params": {"radius": "2 mm", "edge_tokens": ["e1", "e2"]},
+                    }
+                ],
+            }
+        )
+        res = builder.apply_all(design)
+        self.assertTrue(res["ok"])
+        self.assertEqual(recorded, [("modern", 2, "2 mm")])
+
 
 if __name__ == "__main__":
     unittest.main()

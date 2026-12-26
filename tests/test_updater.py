@@ -49,9 +49,21 @@ class TestGitHubUpdater(unittest.TestCase):
             validate_release_asset_url("https://api.github.com/repos/Rumbuck274/PARMA/zipball/main")
         with self.assertRaises(ValueError):
             validate_release_asset_url("http://github.com/Rumbuck274/PARMA/releases/download/v0.2.0/PARMA-v0.2.0.zip")
+        with self.assertRaises(ValueError):
+            validate_release_asset_url("https://evil.example/Rumbuck274/PARMA/releases/download/v0.2.0/PARMA-v0.2.0.zip")
 
         # Valid tagged release zip passes.
         validate_release_asset_url("https://github.com/Rumbuck274/PARMA/releases/download/v0.2.0/PARMA-v0.2.0.zip")
+
+    def test_zip_slip_sibling_prefix_is_rejected(self) -> None:
+        from PARMA.updater.github_updater import _is_within_directory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "staged"
+            stage.mkdir()
+            sibling = Path(tmp) / "staged_evil" / "pwn.py"
+            self.assertFalse(_is_within_directory(stage, sibling))
+            self.assertTrue(_is_within_directory(stage, stage / "PARMA" / "PARMA.py"))
 
     def test_sha256_verification_strips_prefix_and_fails_on_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -21,12 +21,14 @@ import sys
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional
+from xml.sax.saxutils import escape as xml_escape
 
 REPO_ROOT = Path(__file__).resolve().parent
 ADDIN_DIR = REPO_ROOT / "PARMA"
 INSTALLER_DIR = REPO_ROOT / "installer"
 DIST_DIR = REPO_ROOT / "dist"
 
+# Explicit allowlist of add-in files/subpackages included in release archives.
 INCLUDED_ADDIN_ITEMS = (
     "PARMA.py",
     "PARMA.manifest",
@@ -36,6 +38,7 @@ INCLUDED_ADDIN_ITEMS = (
     "updater",
 )
 
+# Defensive exclusion sets so caches, tests, or local secrets can never leak into zips.
 EXCLUDED_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", "tests", ".parma"})
 EXCLUDED_FILE_NAMES = frozenset({"config.json", ".DS_Store", "Thumbs.db", "update_cache.json"})
 EXCLUDED_SUFFIXES = frozenset({".pyc", ".pyo", ".env", ".log", ".bak"})
@@ -89,7 +92,7 @@ def should_include_file(path: Path) -> bool:
 
 
 def collect_addin_files(addin_dir: Path = ADDIN_DIR) -> List[Path]:
-    """Collect sorted relative paths of clean add-in files to package."""
+    """Collect sorted paths of clean add-in files to package."""
     collected: List[Path] = []
     for item_name in INCLUDED_ADDIN_ITEMS:
         item_path = addin_dir / item_name
@@ -107,13 +110,14 @@ def collect_addin_files(addin_dir: Path = ADDIN_DIR) -> List[Path]:
 
 def build_package_contents_xml(version: str) -> str:
     """Generate valid Autodesk ApplicationPlugins PackageContents.xml metadata."""
+    safe_ver = xml_escape(version, {'"': "&quot;"})
     return f'''<?xml version="1.0" encoding="utf-8"?>
 <ApplicationPackage
   SchemaVersion="1.0"
   AutodeskProduct="Fusion"
   ProductType="Application"
   Name="PARMA"
-  AppVersion="{version}"
+  AppVersion="{safe_ver}"
   Description="PARMA (Parametric AI Review and Modelling Assistant) for Autodesk Fusion."
   Author="Rumbuck274"
   AppNameSpace="appstore.exchange.autodesk.com"
@@ -124,7 +128,7 @@ def build_package_contents_xml(version: str) -> str:
     <RuntimeRequirements OS="Win64|macOS" Platform="Fusion" />
     <ComponentEntry
       AppName="PARMA"
-      Version="{version}"
+      Version="{safe_ver}"
       ModuleName="./Contents/PARMA.manifest"
       AppDescription="Parametric AI Review and Modelling Assistant" />
   </Components>
@@ -133,6 +137,7 @@ def build_package_contents_xml(version: str) -> str:
 
 
 def sha256_file(path: Path) -> str:
+    """Compute lowercase SHA-256 hex digest of a deliverable file."""
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(65536), b""):
@@ -141,7 +146,7 @@ def sha256_file(path: Path) -> str:
 
 
 def run_syntax_checks(repo_root: Path = REPO_ROOT) -> None:
-    """Compile all Python files in PARMA/ and tests/ to catch syntax errors."""
+    """Compile all Python files in PARMA/ and tests/ to catch syntax errors before zipping."""
     ok = compileall.compile_dir(str(repo_root / "PARMA"), quiet=1, force=False)
     if not ok:
         raise RuntimeError("Python syntax check failed for PARMA/.")
@@ -183,7 +188,7 @@ def build_packages(
     manifest_data["version"] = version
     manifest_bytes = (json.dumps(manifest_data, indent=2) + "\n").encode("utf-8")
 
-    # 1. Build dist/PARMA-vX.Y.Z.zip with top-level PARMA/
+    # 1. Build dist/PARMA-vX.Y.Z.zip with top-level PARMA/ for API/AddIns.
     addin_zip = out_dir / f"PARMA-v{version}.zip"
     with zipfile.ZipFile(addin_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file_path in files:
@@ -194,7 +199,7 @@ def build_packages(
             else:
                 zf.write(file_path, arcname)
 
-    # 2. Build dist/PARMA-vX.Y.Z-Bundle.zip with top-level PARMA.bundle/
+    # 2. Build dist/PARMA-vX.Y.Z-Bundle.zip with top-level PARMA.bundle/ for ApplicationPlugins.
     bundle_zip = out_dir / f"PARMA-v{version}-Bundle.zip"
     with zipfile.ZipFile(bundle_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("PARMA.bundle/PackageContents.xml", build_package_contents_xml(version).encode("utf-8"))
@@ -206,7 +211,7 @@ def build_packages(
             else:
                 zf.write(file_path, arcname)
 
-    # 3. Copy installer helpers to dist/installer/
+    # 3. Copy installer helpers to dist/installer/.
     src_installer = repo_root / "installer"
     dst_installer = out_dir / "installer"
     if src_installer.exists():
@@ -214,7 +219,7 @@ def build_packages(
             shutil.rmtree(dst_installer)
         shutil.copytree(src_installer, dst_installer)
 
-    # 4. Generate SHA256SUMS.txt covering the zip deliverables
+    # 4. Generate SHA256SUMS.txt covering both zip deliverables.
     sums_path = out_dir / "SHA256SUMS.txt"
     lines = [
         f"{sha256_file(addin_zip)}  {addin_zip.name}",
