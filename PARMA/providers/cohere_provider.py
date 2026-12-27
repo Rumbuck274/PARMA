@@ -99,7 +99,12 @@ class CohereProvider(BaseProvider):
             for item in (parsed.get("models") or [])
             if isinstance(item, dict) and item.get("name")
         ]
-        return filter_cad_models(raw_models, preferred_default="command-a-03-2025")
+        return filter_cad_models(
+            raw_models,
+            preferred_default="command-a-03-2025",
+            provider_id=self.id,
+            provider_supports_vision=bool(self.supports_vision),
+        )
 
     def send_turn(
         self,
@@ -108,6 +113,7 @@ class CohereProvider(BaseProvider):
         system_prompt: str,
         config: Dict[str, Any],
         image_path: Optional[str] = None,
+        attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Send one chat turn to Cohere's v2 /chat endpoint."""
         endpoint = str(config.get("endpoint_url") or DEFAULT_COHERE_ENDPOINT).strip()

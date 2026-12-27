@@ -77,6 +77,9 @@ PARAMETRIC & CONSTRUCTION PLANE RULES:
 - Origin axes can be referenced as "X", "Y", "Z"; origin point as "ORIGIN" or [x_mm, y_mm, z_mm].
 - When a mesh_analysis report is included in context, rebuild the mesh as a clean native parametric
   solid using the measured bounding box, dominant planar levels, and cylindrical holes/bosses.
+- When reference images or videos are attached with per-file user context notes, study them carefully
+  alongside the user's explanations to extract proportions, mating geometry, or design intent before
+  proposing your parametric plan.
 - Allowed actions ONLY:
   upsert_parameter, create_component,
   create_offset_plane, create_plane_at_angle, create_tangent_plane, create_midplane,
@@ -258,14 +261,319 @@ def is_cad_suitable_model(model_id: str, metadata: Optional[Dict[str, Any]] = No
     return True
 
 
+# Known model substrings indicating vision (image analysis) capability across
+# cloud and local LLM families.
+_VISION_MODEL_PATTERNS = (
+    "vision",
+    "-vl",
+    "2.5vl",
+    "llava",
+    "bakllava",
+    "moondream",
+    "minicpm-v",
+    "pixtral",
+    "internvl",
+    "cogvlm",
+    "yi-vl",
+    "qvq",
+    "gemma3",
+    "gemma-3",
+    "llama-4",
+    "llama4",
+    "phi-4-multimodal",
+    "mistral-small-3",
+    "mistral-small3.1",
+    "mistral-medium-3",
+    "mistral-large-latest",
+    "mistral-large-25",
+    "qwen-omni",
+    "qwen2.5-omni",
+)
+
+# OpenAI / Azure models that are strictly text-only despite sharing prefixes.
+_OPENAI_TEXT_ONLY_PATTERNS = (
+    "gpt-3.5",
+    "o1-mini",
+    "o1-preview",
+    "gpt-4-0314",
+    "gpt-4-0613",
+    "gpt-4-32k",
+    "codex-mini",
+)
+
+# OpenAI / Azure model prefixes that accept image inputs.
+_OPENAI_VISION_PREFIXES = (
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-4.5",
+    "gpt-4-turbo",
+    "gpt-4-vision",
+    "gpt-5",
+    "chatgpt-4o",
+    "o1",
+    "o3",
+    "o4-mini",
+)
+
+# Providers whose adapters do not accept multimodal image/video inputs.
+_TEXT_ONLY_PROVIDERS = {
+    "deepseek",
+    "cohere",
+    "perplexity",
+    "cerebras",
+    "sambanova",
+    "nvidia_nim",
+    "huggingface",
+}
+
+# Allowed MIME types for user-uploaded reference images and videos.
+ALLOWED_IMAGE_MIME_TYPES = {
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+}
+ALLOWED_VIDEO_MIME_TYPES = {
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+    "video/mpeg",
+    "video/x-msvideo",
+}
+
+
+def detect_model_capabilities(
+    model_id: str,
+    provider_id: str = "",
+    metadata: Optional[Dict[str, Any]] = None,
+    provider_supports_vision: bool = True,
+) -> Dict[str, Any]:
+    """Infer image/video analysis support and API upload restrictions for a model.
+
+    Combines provider metadata (when returned by /models) with known model-family
+    capabilities and documented provider API caps (image count and payload size).
+    """
+    pid = str(provider_id or "").strip().lower()
+    mid = str(model_id or "").strip().lower()
+    # Strip vendor prefix (e.g. "google/gemini-2.5-pro" -> "gemini-2.5-pro") for family matching.
+    bare = mid.split("/", 1)[-1] if "/" in mid else mid
+
+    no_media = {
+        "supports_image": False,
+        "supports_video": False,
+        "max_images": 0,
+        "max_videos": 0,
+        "max_image_mb": 0.0,
+        "max_video_mb": 0.0,
+        "image_limit_note": "",
+        "video_limit_note": "",
+    }
+
+    if not mid or pid in _TEXT_ONLY_PROVIDERS or not provider_supports_vision:
+        return dict(no_media)
+
+    supports_image = False
+    supports_video = False
+
+    # 1. Inspect explicit metadata from provider /models responses when available.
+    if isinstance(metadata, dict):
+        arch = metadata.get("architecture")
+        if isinstance(arch, dict):
+            in_mods = arch.get("input_modalities")
+            if isinstance(in_mods, list):
+                lower_mods = {str(m).strip().lower() for m in in_mods}
+                if "image" in lower_mods:
+                    supports_image = True
+                if "video" in lower_mods:
+                    supports_video = True
+            modality = str(arch.get("modality", "")).lower()
+            if "->" in modality:
+                lhs = modality.split("->", 1)[0]
+                if "image" in lhs:
+                    supports_image = True
+                if "video" in lhs:
+                    supports_video = True
+        caps_list = metadata.get("capabilities")
+        if isinstance(caps_list, list):
+            lower_caps = {str(c).strip().lower() for c in caps_list}
+            if "vision" in lower_caps or "image" in lower_caps:
+                supports_image = True
+            if "video" in lower_caps:
+                supports_video = True
+
+    # 2. Match known multimodal model families.
+    # Google Gemini 1.5+, 2.0+, 2.5+, 3.x support both image and video analysis.
+    if bare.startswith("gemini-") and not bare.startswith("gemini-1.0"):
+        supports_image = True
+        if "pro-vision" not in bare:
+            supports_video = True
+    elif bare.startswith(("claude-3", "claude-4", "claude-sonnet-4", "claude-opus-4", "claude-haiku-4")):
+        supports_image = True
+    elif any(bare.startswith(p) for p in _OPENAI_VISION_PREFIXES) and not any(
+        t in bare for t in _OPENAI_TEXT_ONLY_PATTERNS
+    ):
+        supports_image = True
+    elif bare.startswith(("grok-2-vision", "grok-3", "grok-4", "grok-vision")):
+        supports_image = True
+    elif any(pat in bare for pat in _VISION_MODEL_PATTERNS):
+        supports_image = True
+        if any(vpat in bare for vpat in ("qwen2.5-vl", "qwen3-vl", "qwen-vl-max", "qwen-omni", "qwen2.5-omni")):
+            supports_video = True
+
+    # Only adapters that implement video transport can accept video uploads.
+    if pid not in ("google_gemini", "openrouter", "qwen_dashscope", "openai_compatible"):
+        supports_video = False
+
+    if not supports_image and not supports_video:
+        return dict(no_media)
+
+    # 3. Assign provider/API-specific count and payload size caps.
+    max_images = 10
+    max_image_mb = 10.0
+    image_note = "Up to 10 images (<=10 MB each)"
+
+    if pid == "google_gemini":
+        max_images = 10
+        max_image_mb = 10.0
+        image_note = "Up to 10 images (<=10 MB each; Gemini 20 MB total inline request cap)"
+    elif pid == "anthropic":
+        max_images = 20
+        max_image_mb = 5.0
+        image_note = "Up to 20 images (<=5 MB each; Anthropic Messages API limit)"
+    elif pid in ("openai", "azure_openai", "github_models"):
+        max_images = 10
+        max_image_mb = 20.0
+        image_note = "Up to 10 images (<=20 MB each; OpenAI Vision API limit)"
+    elif pid == "xai":
+        max_images = 10
+        max_image_mb = 10.0
+        image_note = "Up to 10 images (<=10 MB each; xAI Vision API limit)"
+    elif pid == "mistral":
+        max_images = 8
+        max_image_mb = 10.0
+        image_note = "Up to 8 images (<=10 MB each; Mistral Vision API limit)"
+    elif pid == "groq":
+        max_images = 5
+        max_image_mb = 4.0
+        image_note = "Up to 5 images (<=4 MB each; Groq API limit)"
+    elif pid == "qwen_dashscope":
+        max_images = 10
+        max_image_mb = 10.0
+        image_note = "Up to 10 images (<=10 MB each; Qwen VL API limit)"
+    elif pid == "openrouter":
+        max_images = 10
+        max_image_mb = 10.0
+        image_note = "Up to 10 images (<=10 MB each; subject to upstream model API limits)"
+    elif pid in ("ollama_native", "openai_compatible", "together", "fireworks"):
+        max_images = 5
+        max_image_mb = 10.0
+        image_note = "Up to 5 images (<=10 MB each; local/serverless memory cap)"
+
+    max_videos = 0
+    max_video_mb = 0.0
+    video_note = ""
+    if supports_video:
+        max_videos = 1
+        max_video_mb = 15.0
+        if pid == "google_gemini":
+            video_note = "Up to 1 short video (<=15 MB inline; Gemini 20 MB total request cap — high token usage)"
+        else:
+            video_note = "Up to 1 short video (<=15 MB inline — high token usage)"
+
+    return {
+        "supports_image": supports_image,
+        "supports_video": supports_video,
+        "max_images": max_images if supports_image else 0,
+        "max_videos": max_videos,
+        "max_image_mb": max_image_mb if supports_image else 0.0,
+        "max_video_mb": max_video_mb,
+        "image_limit_note": image_note if supports_image else "",
+        "video_limit_note": video_note,
+    }
+
+
+def format_model_capability_flags(caps: Dict[str, Any]) -> str:
+    """Return a concise capability tag string such as '[Image, Video]' or '[Image]'."""
+    tags: List[str] = []
+    if caps.get("supports_image"):
+        tags.append("Image")
+    if caps.get("supports_video"):
+        tags.append("Video")
+    return f"[{', '.join(tags)}]" if tags else ""
+
+
+def normalise_attachments(
+    attachments: Optional[List[Dict[str, Any]]] = None,
+    image_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Normalise optional viewport screenshot + user-uploaded reference images/videos."""
+    normalised: List[Dict[str, Any]] = []
+
+    encoded_shot = encode_image_base64(image_path)
+    if encoded_shot:
+        normalised.append(
+            {
+                "kind": "image",
+                "filename": "fusion_viewport.png",
+                "mime_type": "image/png",
+                "data_base64": encoded_shot,
+                "context": "Autodesk Fusion active viewport screenshot",
+                "is_viewport_screenshot": True,
+            }
+        )
+
+    for idx, raw in enumerate(attachments or [], start=1):
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("kind") or "image").strip().lower()
+        if kind not in ("image", "video"):
+            continue
+        data_b64 = str(raw.get("data_base64") or "").strip()
+        if not data_b64:
+            continue
+        # Strip optional data URI prefix if sent from FileReader.readAsDataURL().
+        if "," in data_b64 and data_b64.lower().startswith("data:"):
+            data_b64 = data_b64.split(",", 1)[1].strip()
+        mime_default = "image/png" if kind == "image" else "video/mp4"
+        mime_type = str(raw.get("mime_type") or mime_default).strip().lower()
+        filename = str(raw.get("filename") or f"reference_{kind}_{idx}").strip()
+        context_note = str(raw.get("context") or "").strip()
+        normalised.append(
+            {
+                "kind": kind,
+                "filename": filename,
+                "mime_type": mime_type,
+                "data_base64": data_b64,
+                "context": context_note,
+                "is_viewport_screenshot": False,
+            }
+        )
+
+    return normalised
+
+
+def format_attachment_context_label(attachment: Dict[str, Any], index: int) -> str:
+    """Format a clear text label pairing an attached image/video with the user's context note."""
+    kind_title = "Video" if attachment.get("kind") == "video" else "Image"
+    filename = str(attachment.get("filename") or f"{kind_title.lower()}_{index}").strip()
+    context_note = str(attachment.get("context") or "").strip()
+    if context_note:
+        return f"[Reference {kind_title} {index}: {filename}] User context: {context_note}"
+    return f"[Reference {kind_title} {index}: {filename}]"
+
+
 def filter_cad_models(
     raw_models: List[Dict[str, Any]],
     preferred_default: str = "",
+    provider_id: str = "",
+    provider_supports_vision: bool = True,
 ) -> Dict[str, Any]:
-    """Filter raw provider model records down to CAD-suitable chat/code LLMs."""
+    """Filter raw provider model records down to CAD-suitable chat/code LLMs and flag vision/video."""
     total_fetched = len(raw_models)
-    suitable: List[Dict[str, str]] = []
+    suitable: List[Dict[str, Any]] = []
     seen = set()
+    image_capable_count = 0
+    video_capable_count = 0
 
     for entry in raw_models:
         if not isinstance(entry, dict):
@@ -273,22 +581,59 @@ def filter_cad_models(
         mid = str(entry.get("id", "")).strip()
         if not mid or mid in seen:
             continue
-        if not is_cad_suitable_model(mid, entry.get("metadata")):
+        meta = entry.get("metadata")
+        if not is_cad_suitable_model(mid, meta):
             continue
         seen.add(mid)
-        label = str(entry.get("label") or mid).strip()
-        suitable.append({"id": mid, "label": label})
+        base_label = str(entry.get("label") or mid).strip()
+        caps = detect_model_capabilities(
+            mid,
+            provider_id=provider_id,
+            metadata=meta if isinstance(meta, dict) else None,
+            provider_supports_vision=provider_supports_vision,
+        )
+        if caps["supports_image"]:
+            image_capable_count += 1
+        if caps["supports_video"]:
+            video_capable_count += 1
+        flag_str = format_model_capability_flags(caps)
+        display_label = f"{base_label} {flag_str}".strip() if flag_str else base_label
+        suitable.append(
+            {
+                "id": mid,
+                "label": display_label,
+                "raw_label": base_label,
+                "supports_image": caps["supports_image"],
+                "supports_video": caps["supports_video"],
+                "max_images": caps["max_images"],
+                "max_videos": caps["max_videos"],
+                "max_image_mb": caps["max_image_mb"],
+                "max_video_mb": caps["max_video_mb"],
+                "image_limit_note": caps["image_limit_note"],
+                "video_limit_note": caps["video_limit_note"],
+            }
+        )
 
     # Keep the preferred default model at index 0 if present, then sort alphabetically.
     suitable.sort(key=lambda m: (0 if preferred_default and m["id"] == preferred_default else 1, m["id"].lower()))
     filtered_out = max(0, total_fetched - len(suitable))
+
+    cap_parts: List[str] = []
+    if image_capable_count:
+        cap_parts.append(f"{image_capable_count} image-capable")
+    if video_capable_count:
+        cap_parts.append(f"{video_capable_count} video-capable")
+    cap_summary = f" ({', '.join(cap_parts)})" if cap_parts else ""
+
     return {
         "ok": True,
         "models": suitable,
         "total_fetched": total_fetched,
         "filtered_out": filtered_out,
+        "image_capable_count": image_capable_count,
+        "video_capable_count": video_capable_count,
         "message": (
-            f"Loaded {len(suitable)} CAD-suitable model(s) "
+            f"Loaded {len(suitable)} CAD-suitable model(s){cap_summary} "
             f"(filtered out {filtered_out} non-modelling model(s))."
         ),
     }
@@ -310,6 +655,7 @@ class BaseProvider(ABC):
         system_prompt: str,
         config: Dict[str, Any],
         image_path: Optional[str] = None,
+        attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Send one conversation turn and return {'reply': str, 'plan': dict | None, 'raw_meta': dict}."""
         raise NotImplementedError
@@ -324,12 +670,39 @@ class BaseProvider(ABC):
             "message": f"Model listing is not implemented for {self.name}. Enter a model name manually.",
         }
 
+    def default_model_name(self) -> str:
+        """Return the default model or deployment ID declared by this provider."""
+        direct = str(getattr(self, "default_model", "") or "").strip()
+        if direct:
+            return direct
+        for field in self.config_schema or []:
+            if field.get("key") in ("model", "deployment"):
+                return str(field.get("default") or "").strip()
+        return ""
+
+    def get_model_capabilities(
+        self,
+        model_id: str = "",
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Return image/video analysis capabilities and limits for a specific model ID."""
+        resolved_model = str(model_id or "").strip() or self.default_model_name()
+        return detect_model_capabilities(
+            model_id=resolved_model,
+            provider_id=self.id,
+            metadata=metadata,
+            provider_supports_vision=bool(self.supports_vision),
+        )
+
     def describe(self) -> Dict[str, Any]:
         """Return safe metadata for populating the palette UI provider dropdown."""
+        default_model = self.default_model_name()
         return {
             "id": self.id,
             "name": self.name,
             "supports_vision": bool(self.supports_vision),
+            "default_model": default_model,
+            "default_capabilities": self.get_model_capabilities(default_model),
             "config_schema": list(self.config_schema),
         }
 

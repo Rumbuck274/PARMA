@@ -17,7 +17,9 @@ from PARMA.providers.base import (
     build_user_agent,
     encode_image_base64,
     filter_cad_models,
+    format_attachment_context_label,
     http_json_request,
+    normalise_attachments,
     safe_int,
 )
 
@@ -89,7 +91,12 @@ class OllamaNativeProvider(BaseProvider):
             for item in (parsed.get("models") or [])
             if isinstance(item, dict) and item.get("name")
         ]
-        return filter_cad_models(raw_models, preferred_default="qwen2.5-coder:7b")
+        return filter_cad_models(
+            raw_models,
+            preferred_default="qwen2.5-coder:7b",
+            provider_id=self.id,
+            provider_supports_vision=bool(self.supports_vision),
+        )
 
     def send_turn(
         self,
@@ -98,6 +105,7 @@ class OllamaNativeProvider(BaseProvider):
         system_prompt: str,
         config: Dict[str, Any],
         image_path: Optional[str] = None,
+        attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Send one non-streaming turn to local Ollama /api/chat."""
         endpoint = str(config.get("endpoint_url") or DEFAULT_OLLAMA_ENDPOINT).strip()
@@ -113,14 +121,26 @@ class OllamaNativeProvider(BaseProvider):
                 }
             )
 
-        encoded_img = encode_image_base64(image_path)
+        media_items = [
+            item
+            for item in normalise_attachments(attachments=attachments, image_path=image_path)
+            if item.get("kind") == "image"
+        ]
+        has_user_attachments = bool(attachments)
         for idx, msg in enumerate(messages):
             role = "assistant" if msg.get("role") == "assistant" else "user"
-            entry: Dict[str, Any] = {"role": role, "content": str(msg.get("content", ""))}
+            content_text = str(msg.get("content", ""))
+            entry: Dict[str, Any] = {"role": role, "content": content_text}
             is_last_user = idx == len(messages) - 1 and role == "user"
             # Ollama native vision accepts raw base64 strings in a per-message 'images' array.
-            if is_last_user and encoded_img:
-                entry["images"] = [encoded_img]
+            if is_last_user and media_items:
+                entry["images"] = [item["data_base64"] for item in media_items]
+                if has_user_attachments:
+                    notes = [
+                        format_attachment_context_label(item, media_idx)
+                        for media_idx, item in enumerate(media_items, start=1)
+                    ]
+                    entry["content"] = content_text + "\n\nAttached reference media:\n" + "\n".join(notes)
             api_messages.append(entry)
 
         body = {

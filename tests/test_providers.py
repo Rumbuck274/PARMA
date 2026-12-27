@@ -368,6 +368,246 @@ class TestProvidersAndConfigIsolation(unittest.TestCase):
         self.assertEqual(mask_secret("abc"), "****")
         self.assertEqual(mask_secret("sk-abcdef1234"), "****1234")
 
+    def test_model_capability_detection_and_flagging(self) -> None:
+        from PARMA.providers.base import detect_model_capabilities, filter_cad_models
+
+        # Gemini 2.5 Pro supports both image and video with inline limits
+        gem_caps = detect_model_capabilities("gemini-2.5-pro", provider_id="google_gemini", provider_supports_vision=True)
+        self.assertTrue(gem_caps["supports_image"])
+        self.assertTrue(gem_caps["supports_video"])
+        self.assertEqual(gem_caps["max_images"], 10)
+        self.assertEqual(gem_caps["max_videos"], 1)
+        self.assertIn("high token usage", gem_caps["video_limit_note"].lower())
+
+        # Anthropic Claude supports up to 20 images (5 MB each), no video
+        ant_caps = detect_model_capabilities("claude-sonnet-4-20250514", provider_id="anthropic", provider_supports_vision=True)
+        self.assertTrue(ant_caps["supports_image"])
+        self.assertFalse(ant_caps["supports_video"])
+        self.assertEqual(ant_caps["max_images"], 20)
+        self.assertEqual(ant_caps["max_image_mb"], 5.0)
+
+        # OpenAI vision vs text-only models
+        oa_vis = detect_model_capabilities("gpt-4.1", provider_id="openai", provider_supports_vision=True)
+        oa_txt = detect_model_capabilities("o1-mini", provider_id="openai", provider_supports_vision=True)
+        self.assertTrue(oa_vis["supports_image"])
+        self.assertFalse(oa_vis["supports_video"])
+        self.assertFalse(oa_txt["supports_image"])
+
+        # Groq enforces strict 5 images / 4 MB cap on vision models
+        groq_vis = detect_model_capabilities("meta-llama/llama-4-scout-17b-16e-instruct", provider_id="groq", provider_supports_vision=True)
+        groq_txt = detect_model_capabilities("llama-3.3-70b-versatile", provider_id="groq", provider_supports_vision=True)
+        self.assertTrue(groq_vis["supports_image"])
+        self.assertEqual(groq_vis["max_images"], 5)
+        self.assertEqual(groq_vis["max_image_mb"], 4.0)
+        self.assertFalse(groq_txt["supports_image"])
+
+        # Ollama local vision vs coder models
+        ol_vis = detect_model_capabilities("qwen2.5vl:7b", provider_id="ollama_native", provider_supports_vision=True)
+        ol_txt = detect_model_capabilities("qwen2.5-coder:7b", provider_id="ollama_native", provider_supports_vision=True)
+        self.assertTrue(ol_vis["supports_image"])
+        self.assertFalse(ol_txt["supports_image"])
+
+        # OpenRouter metadata drives both image and video flags
+        or_res = filter_cad_models(
+            [
+                {
+                    "id": "custom/multimodal-llm",
+                    "label": "Custom Multimodal",
+                    "metadata": {"architecture": {"input_modalities": ["text", "image", "video"], "modality": "text+image+video->text"}},
+                },
+                {
+                    "id": "custom/text-llm",
+                    "label": "Custom Text",
+                    "metadata": {"architecture": {"input_modalities": ["text"], "modality": "text->text"}},
+                },
+            ],
+            provider_id="openrouter",
+            provider_supports_vision=True,
+        )
+        by_id = {m["id"]: m for m in or_res["models"]}
+        self.assertTrue(by_id["custom/multimodal-llm"]["supports_image"])
+        self.assertTrue(by_id["custom/multimodal-llm"]["supports_video"])
+        self.assertIn("[Image, Video]", by_id["custom/multimodal-llm"]["label"])
+        self.assertFalse(by_id["custom/text-llm"]["supports_image"])
+        self.assertEqual(or_res["image_capable_count"], 1)
+        self.assertEqual(or_res["video_capable_count"], 1)
+
+    def test_multimodal_attachments_with_context_across_providers(self) -> None:
+        import base64
+
+        img_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfakeimg").decode("ascii")
+        vid_b64 = base64.b64encode(b"\x00\x00\x00\x18ftypmp42fakevid").decode("ascii")
+        attachments = [
+            {
+                "kind": "image",
+                "filename": "bracket_sketch.png",
+                "mime_type": "image/png",
+                "data_base64": img_b64,
+                "context": "Hand-drawn side profile showing 60 mm hole spacing.",
+            },
+            {
+                "kind": "video",
+                "filename": "hinge_motion.mp4",
+                "mime_type": "video/mp4",
+                "data_base64": vid_b64,
+                "context": "Shows lid pivot clearance against the back wall.",
+            },
+        ]
+
+        # 1. Gemini receives both image & video inline_data with per-item context labels
+        gem_captured = {}
+
+        def fake_gem(req, timeout=60):
+            gem_captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeHTTPResp(
+                {"candidates": [{"content": {"parts": [{"text": '{"reply": "Analysed media.", "plan": null}'}]}}]}
+            )
+
+        res_g = GeminiProvider(urlopen_fn=fake_gem).send_turn(
+            [{"role": "user", "content": "Model this bracket"}],
+            {},
+            "sys",
+            {"api_key": "gem-key", "model": "gemini-2.5-pro"},
+            attachments=attachments,
+        )
+        self.assertEqual(res_g["reply"], "Analysed media.")
+        gem_parts = gem_captured["body"]["contents"][0]["parts"]
+        # user text + (context + inline_data) * 2 = 5 parts
+        self.assertEqual(len(gem_parts), 5)
+        self.assertIn("bracket_sketch.png", gem_parts[1]["text"])
+        self.assertIn("60 mm hole spacing", gem_parts[1]["text"])
+        self.assertEqual(gem_parts[2]["inline_data"]["mime_type"], "image/png")
+        self.assertIn("hinge_motion.mp4", gem_parts[3]["text"])
+        self.assertIn("lid pivot clearance", gem_parts[3]["text"])
+        self.assertEqual(gem_parts[4]["inline_data"]["mime_type"], "video/mp4")
+
+        # 2. Anthropic receives image + context text block (and skips video)
+        ant_captured = {}
+
+        def fake_ant(req, timeout=60):
+            ant_captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeHTTPResp(
+                {"model": "claude-sonnet-4-20250514", "content": [{"type": "text", "text": '{"reply": "Claude ok.", "plan": null}'}]}
+            )
+
+        AnthropicProvider(urlopen_fn=fake_ant).send_turn(
+            [{"role": "user", "content": "Model this"}],
+            {},
+            "sys",
+            {"api_key": "ant-key"},
+            attachments=attachments,
+        )
+        ant_blocks = ant_captured["body"]["messages"][0]["content"]
+        self.assertEqual(ant_blocks[0]["type"], "text")
+        self.assertIn("bracket_sketch.png", ant_blocks[0]["text"])
+        self.assertEqual(ant_blocks[1]["type"], "image")
+        self.assertEqual(ant_blocks[2]["type"], "text")
+
+        # 3. OpenRouter (OpenAI-compatible) sends both image_url and video_url with context
+        or_captured = {}
+
+        def fake_or(req, timeout=60):
+            or_captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeHTTPResp(
+                {"choices": [{"message": {"content": '{"reply": "Router ok.", "plan": null}'}}]}
+            )
+
+        OpenRouterProvider(urlopen_fn=fake_or).send_turn(
+            [{"role": "user", "content": "Model this"}],
+            {},
+            "sys",
+            {"api_key": "or-key", "model": "google/gemini-2.5-pro"},
+            attachments=attachments,
+        )
+        or_blocks = or_captured["body"]["messages"][-1]["content"]
+        types = [b["type"] for b in or_blocks]
+        self.assertIn("image_url", types)
+        self.assertIn("video_url", types)
+
+        # 4. Ollama appends context notes to content and attaches base64 images
+        ol_captured = {}
+
+        def fake_ol(req, timeout=120):
+            ol_captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeHTTPResp(
+                {"model": "qwen2.5vl:7b", "message": {"content": '{"reply": "Ollama vision ok.", "plan": null}'}}
+            )
+
+        OllamaNativeProvider(urlopen_fn=fake_ol).send_turn(
+            [{"role": "user", "content": "Model this"}],
+            {},
+            "sys",
+            {"model": "qwen2.5vl:7b"},
+            attachments=[attachments[0]],
+        )
+        ol_user_msg = ol_captured["body"]["messages"][-1]
+        self.assertEqual(ol_user_msg["images"], [img_b64])
+        self.assertIn("60 mm hole spacing", ol_user_msg["content"])
+
+    def test_palette_attachment_validation_and_capabilities(self) -> None:
+        import base64
+        from PARMA.ui.palette import ParmaPaletteController
+
+        small_img = base64.b64encode(b"\x89PNG\r\n\x1a\n1234").decode("ascii")
+        small_vid = base64.b64encode(b"\x00\x00\x00\x18ftypmp42").decode("ascii")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(base_dir=Path(tmp) / ".parma")
+            addin_dir = Path(__file__).resolve().parent.parent / "PARMA"
+            ctrl = ParmaPaletteController(app=None, addin_dir=addin_dir, config_store=store)
+
+            # Query Gemini capabilities
+            gem_caps = ctrl.handle_incoming_action(
+                "get_model_capabilities", {"provider_id": "google_gemini", "model": "gemini-2.5-pro"}
+            )
+            self.assertTrue(gem_caps["ok"])
+            self.assertTrue(gem_caps["capabilities"]["supports_image"])
+            self.assertTrue(gem_caps["capabilities"]["supports_video"])
+
+            # Reject images on text-only DeepSeek
+            ds_caps = ctrl._resolve_active_model_capabilities("deepseek", "deepseek-chat")
+            _, err_img = ctrl._validate_attachments(
+                [{"kind": "image", "filename": "a.png", "mime_type": "image/png", "data_base64": small_img, "context": "ref"}],
+                caps=ds_caps,
+                provider_id="deepseek",
+            )
+            self.assertIsNotNone(err_img)
+            self.assertIn("does not support image analysis", err_img)
+
+            # Reject video on image-only Claude
+            cl_caps = ctrl._resolve_active_model_capabilities("anthropic", "claude-sonnet-4-20250514")
+            _, err_vid = ctrl._validate_attachments(
+                [{"kind": "video", "filename": "clip.mp4", "mime_type": "video/mp4", "data_base64": small_vid, "context": "motion"}],
+                caps=cl_caps,
+                provider_id="anthropic",
+            )
+            self.assertIsNotNone(err_vid)
+            self.assertIn("does not support video analysis", err_vid)
+
+            # Reject >5 images on Groq vision model
+            groq_caps = ctrl._resolve_active_model_capabilities("groq", "meta-llama/llama-4-scout-17b-16e-instruct")
+            six_imgs = [
+                {"kind": "image", "filename": f"img_{i}.png", "mime_type": "image/png", "data_base64": small_img, "context": f"view {i}"}
+                for i in range(6)
+            ]
+            _, err_cap = ctrl._validate_attachments(six_imgs, caps=groq_caps, provider_id="groq")
+            self.assertIsNotNone(err_cap)
+            self.assertIn("Too many reference images", err_cap)
+
+            # Accept valid image + video with context on Gemini
+            valid, err_ok = ctrl._validate_attachments(
+                [
+                    {"kind": "image", "filename": "a.png", "mime_type": "image/png", "data_base64": small_img, "context": "Top view"},
+                    {"kind": "video", "filename": "b.mp4", "mime_type": "video/mp4", "data_base64": small_vid, "context": "Hinge test"},
+                ],
+                caps=gem_caps["capabilities"],
+                provider_id="google_gemini",
+            )
+            self.assertIsNone(err_ok)
+            self.assertEqual(len(valid), 2)
+            self.assertEqual(valid[0]["context"], "Top view")
+            self.assertEqual(valid[1]["context"], "Hinge test")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ PARMA is an open-source, zero-dependency Autodesk Fusion add-in that acts as a p
 
 > **Start Here — Illustrated How-To Guide**
 >
-> For visual examples, renders, feature-by-feature explanations, and a complete step-by-step **dual cupholder walkthrough**, read **[`PARMA_How_To_Guide.pdf`](PARMA_How_To_Guide.pdf)** (15 pages, included in this repository). This README gives you a full technical and feature overview; the PDF shows you how everything looks and fits together in practice.
+> For visual examples, renders, feature-by-feature explanations, and a complete step-by-step **dual cupholder walkthrough**, read **[`PARMA_How_To_Guide.pdf`](PARMA_How_To_Guide.pdf)** (16 pages, included in this repository). This README gives you a full technical and feature overview; the PDF shows you how everything looks and fits together in practice.
 
 ---
 
@@ -33,10 +33,11 @@ PARMA packs a comprehensive parametric CAD, learning, reverse-engineering, and 3
 - **Guided "Build It Yourself" Mode & Check My Model:** Displays the exact Fusion toolbar path and plain-English teaching note under every step so you can build the model yourself and click **Check My Model** for live timeline feedback and coaching.
 - **Split to 3D Printer (Feature-Aligned):** Assesses your active model (or analysed mesh) against **10 curated 3D printer profiles + Custom Bed** and **6 filament/resin material profiles**, recommending sensible feature-aligned splits, material-tuned click-together joinery, and automatic mating face labels (`A1 ↔ A1`, `A2 ↔ A2`, etc.).
 - **Mesh to Solid (STL / OBJ Reverse-Engineering):** Pure-stdlib Binary STL, ASCII STL, and Wavefront OBJ analyser (also supports an imported Fusion `MeshBody`). Extracts metric bounding box, volume, surface area, watertightness, dominant planar levels, cylindrical holes/bosses, and Z cross-section slices so the AI can rebuild meshes into native parametric solids.
+- **Reference Images & Video Analysis (Multimodal Models):** Automatically flags image-capable (`[Image]`) and video-capable (`[Video]`) models when fetching models in Settings. When an image- or video-capable model is selected, optionally attach reference photos, sketches, technical drawings, or a short video clip—each with its own **Context** box so you can tell the AI why the file is there, what it shows, and how it is relevant (with automatic API count/size enforcement and a clear high-token-usage warning for video).
 - **One-Click DFM / 3D-Printability Check:** Read-only engineering audit checking thin walls, stress concentrations, missing fillets/chamfers, overhangs/bridging/orientation/clearances, ISO 273 fastener sizes, unlinked dimensions, and timeline health.
-- **Opt-In Per-Turn Context Controls:** **Send Selection** (`entityToken`), **Include Model Summary** (off by default, with live char/token estimate), **Attach Screenshot** (off by default, vision-capable providers only), and **Review Only Mode** (strictly blocks mutating steps in code).
+- **Opt-In Per-Turn Context Controls:** **Send Selection** (`entityToken`), **Include Model Summary** (off by default, with live char/token estimate), **Attach Screenshot** (off by default, vision-capable models only), and **Review Only Mode** (strictly blocks mutating steps in code).
 - **Metric CAD Tools, Presets & Exports:** Editable metric clearance presets (`~/.parma/presets.json`), **Check Interference**, **Mass & Volume**, **Save Design Note** (with secret guard), **Export STL / STEP / DXF**, **Save Standalone Script**, and **Undo / Redo**.
-- **21 Built-In AI & LLM Providers + Auto Model Filtering:** Pure-stdlib adapters for major cloud and local APIs, with automatic `/models` discovery that filters out image, video, audio, embedding, reranker, and moderation models.
+- **21 Built-In AI & LLM Providers + Auto Model Filtering:** Pure-stdlib adapters for major cloud and local APIs, with automatic `/models` discovery that flags `[Image]` and `[Video]` models while filtering out image/video/audio generators, embeddings, rerankers, and moderation models.
 - **Safe Manual GitHub Releases Updater:** Manual-only update checks with 24-hour caching, rate-limit handling, SHA-256 verification against the GitHub Releases API, automatic backup of the previous `PARMA/` folder, and zero changes to `~/.parma/`.
 
 > Read **[`PARMA_How_To_Guide.pdf`](PARMA_How_To_Guide.pdf)** for illustrated walkthroughs and renders showing these features in action.
@@ -187,13 +188,27 @@ Click **DFM / Print Check** in the toolbar for a quick, strictly read-only engin
 2. FDM / Resin overhangs, bridging, bed orientation, and print clearances.
 3. Metric fastener hole sizes (ISO 273) and parametric cleanliness (unlinked dimensions or timeline warnings).
 
-### 7. Opt-In Per-Turn Context Controls & Review Only Mode
+### 7. Opt-In Per-Turn Context Controls, Reference Images & Video Analysis, and Review Only Mode
 
 Nothing in your Fusion document is sent to an AI provider unless you opt in:
 
 - **Send Selection:** Captures `ui.activeSelections` (names, types, and `entityToken` values) for targeted follow-up edits.
 - **Include Model Summary (off by default):** Displays an approximate character/token estimate before sending.
-- **Attach Screenshot (off by default):** Captures the active viewport to a temporary PNG, sends it only when the active provider has `supports_vision = True`, and deletes the temp file immediately after the request completes.
+- **Attach Screenshot (off by default):** Captures the active viewport to a temporary PNG, sends it only when the selected model supports image analysis, and deletes the temp file immediately after the request completes.
+- **Reference Images & Video Analysis (Optional):**
+  - **Automatic Model Flagging:** When you click **Fetch Suitable Models** in **Settings** (or open Settings with a saved key), PARMA tags multimodal CAD models with **`[Image]`** or **`[Image, Video]`** and displays the exact model/API limits below the model picker.
+  - **Optional Reference Image Uploads:** Whenever your selected model supports image analysis, a **+ Reference Images** button appears in the chat composer. You do not have to upload anything, or you can attach photos of physical parts, caliper measurements, hand-drawn sketches, or engineering drawings (PNG, JPEG, WebP, GIF).
+  - **Per-Item Context Box:** Every uploaded image (and video) displays a dedicated **Context** text box right next to its thumbnail so you can explain to the AI *why it is there, what it shows, and how it is relevant* (for example: *"Side profile of existing bracket — match the 25 mm flange offset and M5 holes"*). PARMA pairs each context note directly with its corresponding image/video in the API request.
+  - **Optional Reference Video Uploads & High Token Warning:** When a video-capable model is selected (such as Google Gemini 2.5 Pro/Flash, Qwen VL/Omni, or video-capable OpenRouter models), a **+ Reference Video** button also appears alongside a prominent **High Token Usage Warning**.
+    > **Warning — Video Token Usage:** Video analysis consumes a **massive amount of tokens** (often 10,000–100,000+ tokens depending on clip length and resolution). Keep clips short (5–20 seconds), trim to the relevant mechanism/clearance, and prefer still reference images wherever possible.
+  - **Provider & API Upload Limits (enforced automatically):**
+    - **Google Gemini:** Up to 10 images (<=10 MB each) and 1 short video (<=15 MB inline; 20 MB combined inline request cap).
+    - **Anthropic Claude:** Up to 20 images (<=5 MB each; image-only).
+    - **OpenAI / Azure OpenAI / GitHub Models:** Up to 10 images (<=20 MB each; image-only).
+    - **xAI Grok / Alibaba Qwen VL / OpenRouter:** Up to 10 images (<=10 MB each; Qwen VL/Omni and Gemini via OpenRouter also support 1 short video <=15 MB).
+    - **Mistral AI:** Up to 8 images (<=10 MB each; image-only).
+    - **Groq Cloud (Llama 4 / Llama 3.2 Vision):** Up to 5 images (<=4 MB each; image-only).
+    - **Ollama Local / Custom OpenAI-Compatible / Together / Fireworks:** Up to 5 images (<=10 MB each) when a vision model (e.g. `qwen2.5vl`, `llama3.2-vision`, `llava`, `gemma3`) is selected.
 - **Review Only Mode:** Instructs the AI to inspect and explain your timeline and parameters while `PARMA/core/plan_schema.py` strictly blocks all parameter edits and mutating CAD actions in code.
 
 ### 8. Metric CAD Tools, Tolerance Presets, Design Notes & Exports
@@ -342,7 +357,7 @@ Anyone can extend PARMA to talk to a custom internal endpoint or new LLM provide
 ## Repository Structure
 
 ```text
-PARMA_How_To_Guide.pdf      # Illustrated 15-page how-to guide with renders & dual cupholder walkthrough
+PARMA_How_To_Guide.pdf      # Illustrated 16-page how-to guide with renders & dual cupholder walkthrough
 PARMA_Logo.png              # Project logo
 PARMA/
   PARMA.py                  # Fusion add-in run/stop lifecycle and toolbar command

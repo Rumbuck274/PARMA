@@ -16,7 +16,9 @@ from PARMA.providers.base import (
     build_user_agent,
     encode_image_base64,
     filter_cad_models,
+    format_attachment_context_label,
     http_json_request,
+    normalise_attachments,
     safe_int,
 )
 
@@ -113,7 +115,12 @@ class AzureOpenAIProvider(BaseProvider):
             for item in (parsed.get("data") or [])
             if isinstance(item, dict) and item.get("id")
         ]
-        return filter_cad_models(raw_models, preferred_default=str(config.get("deployment") or "gpt-4o"))
+        return filter_cad_models(
+            raw_models,
+            preferred_default=str(config.get("deployment") or "gpt-4o"),
+            provider_id=self.id,
+            provider_supports_vision=bool(self.supports_vision),
+        )
 
     def send_turn(
         self,
@@ -122,6 +129,7 @@ class AzureOpenAIProvider(BaseProvider):
         system_prompt: str,
         config: Dict[str, Any],
         image_path: Optional[str] = None,
+        attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Send one chat completion turn to an Azure OpenAI deployment."""
         resource = str(config.get("resource_endpoint") or "").strip().rstrip("/")
@@ -146,21 +154,28 @@ class AzureOpenAIProvider(BaseProvider):
                 }
             )
 
-        encoded_img = encode_image_base64(image_path)
+        media_items = [
+            item
+            for item in normalise_attachments(attachments=attachments, image_path=image_path)
+            if item.get("kind") == "image"
+        ]
+        has_user_attachments = bool(attachments)
         for idx, msg in enumerate(messages):
             role = msg.get("role", "user")
             content = str(msg.get("content", ""))
             is_last_user = idx == len(messages) - 1 and role == "user"
-            if is_last_user and encoded_img:
-                api_messages.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": content},
-                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded_img}"}},
-                        ],
-                    }
-                )
+            if is_last_user and media_items:
+                blocks: List[Dict[str, Any]] = [{"type": "text", "text": content}]
+                for media_idx, item in enumerate(media_items, start=1):
+                    if has_user_attachments or not item.get("is_viewport_screenshot"):
+                        blocks.append({"type": "text", "text": format_attachment_context_label(item, media_idx)})
+                    blocks.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{item['mime_type']};base64,{item['data_base64']}"},
+                        }
+                    )
+                api_messages.append({"role": "user", "content": blocks})
                 continue
             api_messages.append({"role": role, "content": content})
 

@@ -130,13 +130,16 @@ class PerplexityProvider(OpenAICompatibleProvider):
             {"id": "sonar-reasoning-pro", "label": "sonar-reasoning-pro"},
             {"id": "sonar-reasoning", "label": "sonar-reasoning"},
         ]
-        return {
-            "ok": True,
-            "models": known,
-            "total_fetched": len(known),
-            "filtered_out": 0,
-            "message": "Loaded 4 Perplexity Sonar chat models (Perplexity does not expose a /models list API).",
-        }
+        from PARMA.providers.base import filter_cad_models
+
+        res = filter_cad_models(
+            known,
+            preferred_default="sonar-pro",
+            provider_id=self.id,
+            provider_supports_vision=bool(self.supports_vision),
+        )
+        res["message"] = "Loaded 4 Perplexity Sonar chat models (Perplexity does not expose a /models list API)."
+        return res
 
 
 class TogetherAIProvider(OpenAICompatibleProvider):

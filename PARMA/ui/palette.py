@@ -14,10 +14,11 @@ directly. Doing so triggers a circular UI wait that freezes Fusion. Instead:
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import adsk.core  # type: ignore
@@ -62,7 +63,12 @@ from ..core.printer_splitter import (
     list_printer_and_material_options,
 )
 from ..core.version import VERSION
-from ..providers.base import SYSTEM_PROMPT_TEMPLATE, discover_providers
+from ..providers.base import (
+    ALLOWED_IMAGE_MIME_TYPES,
+    ALLOWED_VIDEO_MIME_TYPES,
+    SYSTEM_PROMPT_TEMPLATE,
+    discover_providers,
+)
 from ..updater.github_updater import GitHubUpdater
 
 PALETTE_ID = "PARMA_ChatPalette"
@@ -262,6 +268,37 @@ class ParmaPaletteController:
             },
         )
 
+    def _resolve_active_model_capabilities(
+        self,
+        provider_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Resolve image/video analysis capabilities and limits for a provider + model pair."""
+        cfg = self.config_store.load_config()
+        pid = str(provider_id or cfg.get("active_provider") or "openai_compatible").strip()
+        provider = self._providers.get(pid)
+        if provider is None:
+            return {
+                "provider_id": pid,
+                "model": str(model_id or "").strip(),
+                "supports_image": False,
+                "supports_video": False,
+                "max_images": 0,
+                "max_videos": 0,
+                "max_image_mb": 0.0,
+                "max_video_mb": 0.0,
+                "image_limit_note": "",
+                "video_limit_note": "",
+            }
+        pcfg = self.config_store.get_provider_config(pid)
+        resolved_model = (
+            str(model_id or "").strip()
+            or str(pcfg.get("model") or pcfg.get("deployment") or "").strip()
+            or provider.default_model_name()
+        )
+        caps = provider.get_model_capabilities(resolved_model)
+        return {"provider_id": pid, "model": resolved_model, **caps}
+
     def _build_initial_state(self) -> Dict[str, Any]:
         """Build the sanitised bootstrap payload sent to index.html on init."""
         cfg = self.config_store.get_sanitised_config()
@@ -271,6 +308,7 @@ class ParmaPaletteController:
             "version": VERSION,
             "config": cfg,
             "providers": providers_list,
+            "active_model_capabilities": self._resolve_active_model_capabilities(),
             "provider_warnings": self._provider_warnings,
             "presets": presets,
             "printer_options": list_printer_and_material_options(),
@@ -291,7 +329,18 @@ class ParmaPaletteController:
         if action == "save_settings":
             self.config_store.update_settings(payload)
             self.reload_providers()
-            return {"ok": True, "config": self.config_store.get_sanitised_config()}
+            return {
+                "ok": True,
+                "config": self.config_store.get_sanitised_config(),
+                "active_model_capabilities": self._resolve_active_model_capabilities(),
+            }
+
+        if action == "get_model_capabilities":
+            caps = self._resolve_active_model_capabilities(
+                provider_id=payload.get("provider_id"),
+                model_id=payload.get("model"),
+            )
+            return {"ok": True, "capabilities": caps}
 
         if action == "fetch_models":
             return self._start_fetch_models(payload)
@@ -604,6 +653,98 @@ class ParmaPaletteController:
             }
         )
 
+    def _validate_attachments(
+        self,
+        raw_attachments: Any,
+        caps: Dict[str, Any],
+        provider_id: str,
+    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        """Validate user-uploaded reference images/videos against model & API restrictions."""
+        if not raw_attachments:
+            return [], None
+        if not isinstance(raw_attachments, list):
+            return [], "Reference media attachments must be provided as a list."
+
+        validated: List[Dict[str, Any]] = []
+        image_count = 0
+        video_count = 0
+        total_bytes = 0
+
+        for idx, item in enumerate(raw_attachments, start=1):
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "image").strip().lower()
+            if kind not in ("image", "video"):
+                return [], f"Attachment #{idx} has unsupported media type '{kind}'."
+
+            filename = str(item.get("filename") or f"reference_{kind}_{idx}").strip()
+            mime_type = str(item.get("mime_type") or "").strip().lower()
+            data_b64 = str(item.get("data_base64") or "").strip()
+            if "," in data_b64 and data_b64.lower().startswith("data:"):
+                data_b64 = data_b64.split(",", 1)[1].strip()
+            if not data_b64:
+                return [], f"Attachment '{filename}' is empty."
+
+            approx_bytes = (len(data_b64) * 3) // 4
+            total_bytes += approx_bytes
+
+            if kind == "image":
+                if not caps.get("supports_image"):
+                    return [], (
+                        f"Selected model '{caps.get('model') or 'current'}' does not support image analysis. "
+                        "Choose an [Image]-flagged model in Settings or remove attached images."
+                    )
+                if mime_type and mime_type not in ALLOWED_IMAGE_MIME_TYPES:
+                    return [], f"Image '{filename}' has unsupported MIME type '{mime_type}'."
+                image_count += 1
+                max_images = int(caps.get("max_images") or 0)
+                if max_images and image_count > max_images:
+                    return [], (
+                        f"Too many reference images ({image_count}). "
+                        f"Model/API limit: {caps.get('image_limit_note') or f'up to {max_images} images'}."
+                    )
+                max_mb = float(caps.get("max_image_mb") or 10.0)
+                if approx_bytes > int(max_mb * 1024 * 1024):
+                    return [], f"Image '{filename}' exceeds the {max_mb:g} MB per-image API limit."
+            else:
+                if not caps.get("supports_video"):
+                    return [], (
+                        f"Selected model '{caps.get('model') or 'current'}' does not support video analysis. "
+                        "Choose a [Video]-flagged model in Settings or remove attached videos."
+                    )
+                if mime_type and mime_type not in ALLOWED_VIDEO_MIME_TYPES:
+                    return [], f"Video '{filename}' has unsupported MIME type '{mime_type}'."
+                video_count += 1
+                max_videos = int(caps.get("max_videos") or 0)
+                if max_videos and video_count > max_videos:
+                    return [], (
+                        f"Too many reference videos ({video_count}). "
+                        f"Model/API limit: {caps.get('video_limit_note') or f'up to {max_videos} video'}."
+                    )
+                max_mb = float(caps.get("max_video_mb") or 15.0)
+                if approx_bytes > int(max_mb * 1024 * 1024):
+                    return [], f"Video '{filename}' exceeds the {max_mb:g} MB inline video API limit."
+
+            validated.append(
+                {
+                    "kind": kind,
+                    "filename": filename[:120],
+                    "mime_type": mime_type or ("image/png" if kind == "image" else "video/mp4"),
+                    "data_base64": data_b64,
+                    "context": str(item.get("context") or "").strip()[:2000],
+                }
+            )
+
+        # Enforce total inline payload cap (Gemini enforces 20 MB total inline request size).
+        total_cap_mb = 20.0 if provider_id == "google_gemini" else 50.0
+        if total_bytes > int(total_cap_mb * 1024 * 1024):
+            return [], (
+                f"Combined reference media size exceeds the {total_cap_mb:g} MB inline request cap "
+                f"for this provider. Remove or compress files before sending."
+            )
+
+        return validated, None
+
     def _start_ai_turn(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Collect optional CAD context on the main thread, then dispatch the HTTP call in a worker."""
         prompt = str(payload.get("prompt", "")).strip()
@@ -620,6 +761,18 @@ class ParmaPaletteController:
         include_summary = bool(payload.get("include_summary", False))
         attach_screenshot = bool(payload.get("attach_screenshot", False))
 
+        provider_cfg = self.config_store.get_provider_config(provider_id)
+        active_model = str(provider_cfg.get("model") or provider_cfg.get("deployment") or provider.default_model_name())
+        caps = self._resolve_active_model_capabilities(provider_id=provider_id, model_id=active_model)
+
+        validated_attachments, att_err = self._validate_attachments(
+            payload.get("attachments"),
+            caps=caps,
+            provider_id=provider_id,
+        )
+        if att_err:
+            return {"ok": False, "error": att_err}
+
         # Read Fusion API state here on the main thread before spawning the worker thread.
         context: Dict[str, Any] = {
             "review_only": review_only,
@@ -634,10 +787,10 @@ class ParmaPaletteController:
 
         image_path: Optional[str] = None
         if attach_screenshot:
-            if not getattr(provider, "supports_vision", False):
+            if not (getattr(provider, "supports_vision", False) and caps.get("supports_image", False)):
                 return {
                     "ok": False,
-                    "error": f"Provider '{provider.name}' does not support vision screenshots.",
+                    "error": f"Selected model '{active_model}' on '{provider.name}' does not support vision screenshots.",
                 }
             shot = capture_viewport_screenshot(self.app)
             if not shot.get("ok"):
@@ -650,7 +803,6 @@ class ParmaPaletteController:
         self._append_message("user", prompt)
         # Send only the most recent 12 turns to keep token usage predictable.
         messages_snapshot = list(self._messages[-12:])
-        provider_cfg = self.config_store.get_provider_config(provider_id)
 
         system_prompt = SYSTEM_PROMPT_TEMPLATE
         if review_only:
@@ -659,15 +811,26 @@ class ParmaPaletteController:
                 "Do NOT propose parameter edits or mutating CAD steps (set plan to null)."
             )
 
+        # Keep backward compatibility with custom ~/.parma/providers/ adapters that
+        # only define send_turn(..., image_path=None) without an attachments kwarg.
+        send_sig = inspect.signature(provider.send_turn)
+        accepts_attachments = (
+            "attachments" in send_sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in send_sig.parameters.values())
+        )
+
         def _worker() -> Dict[str, Any]:
             try:
-                res = provider.send_turn(
-                    messages=messages_snapshot,
-                    context=context,
-                    system_prompt=system_prompt,
-                    config=provider_cfg,
-                    image_path=image_path,
-                )
+                kwargs: Dict[str, Any] = {
+                    "messages": messages_snapshot,
+                    "context": context,
+                    "system_prompt": system_prompt,
+                    "config": provider_cfg,
+                    "image_path": image_path,
+                }
+                if accepts_attachments:
+                    kwargs["attachments"] = validated_attachments or None
+                res = provider.send_turn(**kwargs)
                 res["review_only"] = review_only
                 return res
             finally:

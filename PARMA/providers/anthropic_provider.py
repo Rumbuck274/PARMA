@@ -16,7 +16,9 @@ from PARMA.providers.base import (
     build_user_agent,
     encode_image_base64,
     filter_cad_models,
+    format_attachment_context_label,
     http_json_request,
+    normalise_attachments,
     safe_int,
 )
 
@@ -122,7 +124,12 @@ class AnthropicProvider(BaseProvider):
             for item in (parsed.get("data") or [])
             if isinstance(item, dict) and item.get("id")
         ]
-        return filter_cad_models(raw_models, preferred_default="claude-sonnet-4-20250514")
+        return filter_cad_models(
+            raw_models,
+            preferred_default="claude-sonnet-4-20250514",
+            provider_id=self.id,
+            provider_supports_vision=bool(self.supports_vision),
+        )
 
     def send_turn(
         self,
@@ -131,8 +138,9 @@ class AnthropicProvider(BaseProvider):
         system_prompt: str,
         config: Dict[str, Any],
         image_path: Optional[str] = None,
+        attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Send one turn to Anthropic /v1/messages with optional base64 PNG viewport image."""
+        """Send one turn to Anthropic /v1/messages with optional reference image blocks."""
         endpoint = str(config.get("endpoint_url") or "https://api.anthropic.com/v1/messages").strip()
         api_key = str(config.get("api_key") or "").strip()
         if not api_key:
@@ -146,25 +154,35 @@ class AnthropicProvider(BaseProvider):
         if context:
             full_system += "\n\nCurrent Fusion context (JSON):\n" + json.dumps(context, ensure_ascii=False)
 
-        encoded_img = encode_image_base64(image_path)
+        media_items = [
+            item
+            for item in normalise_attachments(attachments=attachments, image_path=image_path)
+            if item.get("kind") == "image"
+        ]
+        has_user_attachments = bool(attachments)
         api_messages: List[Dict[str, Any]] = []
         for idx, msg in enumerate(messages):
             role = "assistant" if msg.get("role") == "assistant" else "user"
             text = str(msg.get("content", ""))
             is_last_user = idx == len(messages) - 1 and role == "user"
 
-            if is_last_user and encoded_img:
-                content_val: Any = [
-                    {
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": "image/png",
-                            "data": encoded_img,
-                        },
-                    },
-                    {"type": "text", "text": text},
-                ]
+            if is_last_user and media_items:
+                blocks: List[Dict[str, Any]] = []
+                for media_idx, item in enumerate(media_items, start=1):
+                    if has_user_attachments or not item.get("is_viewport_screenshot"):
+                        blocks.append({"type": "text", "text": format_attachment_context_label(item, media_idx)})
+                    blocks.append(
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": item["mime_type"],
+                                "data": item["data_base64"],
+                            },
+                        }
+                    )
+                blocks.append({"type": "text", "text": text})
+                content_val: Any = blocks
             else:
                 content_val = text
 

@@ -17,7 +17,9 @@ from PARMA.providers.base import (
     build_user_agent,
     encode_image_base64,
     filter_cad_models,
+    format_attachment_context_label,
     http_json_request,
+    normalise_attachments,
     safe_int,
 )
 
@@ -110,7 +112,12 @@ class GeminiProvider(BaseProvider):
             label = str(item.get("displayName") or mid)
             raw_models.append({"id": mid, "label": f"{label} ({mid})" if label != mid else mid, "metadata": item})
 
-        return filter_cad_models(raw_models, preferred_default="gemini-2.5-pro")
+        return filter_cad_models(
+            raw_models,
+            preferred_default="gemini-2.5-pro",
+            provider_id=self.id,
+            provider_supports_vision=bool(self.supports_vision),
+        )
 
     def send_turn(
         self,
@@ -119,8 +126,9 @@ class GeminiProvider(BaseProvider):
         system_prompt: str,
         config: Dict[str, Any],
         image_path: Optional[str] = None,
+        attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Send one conversation turn to Gemini :generateContent with optional PNG vision part."""
+        """Send one conversation turn to Gemini :generateContent with optional image/video parts."""
         base_url = str(config.get("base_url") or DEFAULT_GEMINI_BASE_URL).strip().rstrip("/")
         api_key = str(config.get("api_key") or "").strip()
         if not api_key:
@@ -137,7 +145,8 @@ class GeminiProvider(BaseProvider):
         if context:
             full_system += "\n\nCurrent Fusion context (JSON):\n" + json.dumps(context, ensure_ascii=False)
 
-        encoded_img = encode_image_base64(image_path)
+        media_items = normalise_attachments(attachments=attachments, image_path=image_path)
+        has_user_attachments = bool(attachments)
         contents: List[Dict[str, Any]] = []
         for idx, msg in enumerate(messages):
             # Gemini uses "model" instead of "assistant" for assistant turns.
@@ -146,8 +155,19 @@ class GeminiProvider(BaseProvider):
             parts: List[Dict[str, Any]] = [{"text": text}]
 
             is_last_user = idx == len(messages) - 1 and role == "user"
-            if is_last_user and encoded_img:
-                parts.append({"inline_data": {"mime_type": "image/png", "data": encoded_img}})
+            if is_last_user and media_items:
+                for media_idx, item in enumerate(media_items, start=1):
+                    # Preserve single viewport screenshot layout when no reference attachments exist.
+                    if has_user_attachments or not item.get("is_viewport_screenshot"):
+                        parts.append({"text": format_attachment_context_label(item, media_idx)})
+                    parts.append(
+                        {
+                            "inline_data": {
+                                "mime_type": item["mime_type"],
+                                "data": item["data_base64"],
+                            }
+                        }
+                    )
 
             contents.append({"role": role, "parts": parts})
 

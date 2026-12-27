@@ -460,6 +460,177 @@
       font-size: 11px;
       color: var(--muted);
     }
+
+    .visually-hidden {
+      position: absolute;
+      clip-path: inset(50%);
+      overflow: hidden;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      padding: 0;
+      border: 0;
+      white-space: nowrap;
+    }
+
+    .media-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 11px;
+    }
+
+    .media-bar[hidden] {
+      display: none;
+    }
+
+    .media-bar-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .media-bar button {
+      padding: 3px 8px;
+      font-size: 11px;
+    }
+
+    .media-cap-badge {
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .cap-pill {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: #93c5fd;
+      margin-right: 4px;
+    }
+
+    .cap-pill.video {
+      color: #fcd34d;
+      border-color: var(--warn);
+      background: #332712;
+    }
+
+    .video-token-warning {
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: #332712;
+      border: 1px solid var(--warn);
+      color: #fde68a;
+      font-size: 11px;
+      line-height: 1.4;
+    }
+
+    .video-token-warning[hidden] {
+      display: none;
+    }
+
+    .attachment-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+
+    .attachment-list[hidden] {
+      display: none;
+    }
+
+    .attachment-item {
+      display: flex;
+      gap: 8px;
+      padding: 6px 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      align-items: flex-start;
+    }
+
+    .attachment-item.is-video {
+      border-color: var(--warn);
+    }
+
+    .attachment-thumb-col {
+      width: 68px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .attachment-thumb {
+      width: 68px;
+      height: 52px;
+      object-fit: cover;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      display: block;
+    }
+
+    .attachment-meta {
+      font-size: 10px;
+      color: var(--muted);
+      text-align: center;
+      max-width: 68px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .attachment-context-col {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .attachment-context-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .attachment-context-head label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .att-remove-btn {
+      padding: 2px 6px;
+      font-size: 10px;
+    }
+
+    .attachment-context-input {
+      width: 100%;
+      min-height: 40px;
+      max-height: 90px;
+      resize: vertical;
+      font-size: 11px;
+      padding: 4px 6px;
+    }
   </style>
 </head>
 <body>
@@ -505,10 +676,11 @@
           <li><strong>Guided Mode &amp; Check My Model:</strong> Tick <em>Guided Mode</em> to see exact Fusion toolbar paths and teaching notes on every step, build it yourself, then click <em>Check My Model</em> for live timeline feedback.</li>
           <li><strong>Split to Printer (Feature-Aligned):</strong> Measures your model against 10 curated printer beds (or a custom bed) and 6 material profiles (PLA, PETG, ABS/ASA, TPU, Nylon/PA-CF, Resin) to plan click-together joinery and engraved <code>A1 ↔ A1</code> mating labels.</li>
           <li><strong>Mesh to Solid (STL / OBJ):</strong> Analyses external Binary/ASCII <code>.stl</code> or <code>.obj</code> files (or an active Fusion MeshBody) for metric bounds, planes, holes/bosses, and Z-slices to rebuild meshes into parametric solids.</li>
+          <li><strong>Reference Images &amp; Video Analysis:</strong> Models supporting image or video analysis are automatically flagged (<code>[Image]</code>, <code>[Video]</code>) in Settings. When selected, optionally upload reference photos/sketches (or a short video for video-capable models like Gemini) with a dedicated context box next to each file explaining what it shows and why it is relevant. <em>Note:</em> Video analysis uses a massive amount of tokens—keep clips short or use still images where possible.</li>
           <li><strong>Review, DFM &amp; Tools:</strong> One-click <em>DFM / Print Check</em>, <em>Review Only</em> mode, metric clearance presets, <em>Check Interference</em>, <em>Mass &amp; Volume</em>, secret-guarded Design Notes, Ghost Preview, STL/STEP/DXF export, Standalone Script export, and 21 built-in AI providers (cloud &amp; local Ollama/LM Studio).</li>
         </ul>
         <p>
-          <strong>Full walkthrough &amp; renders:</strong> Open <code>PARMA_How_To_Guide.pdf</code> in the PARMA repository for the illustrated 15-page guide and step-by-step dual cupholder walkthrough.
+          <strong>Full walkthrough &amp; renders:</strong> Open <code>PARMA_How_To_Guide.pdf</code> in the PARMA repository for the illustrated 16-page guide and step-by-step dual cupholder walkthrough.
         </p>
       </details>
 
@@ -573,6 +745,20 @@
           Attach Screenshot
         </label>
       </div>
+
+      <div id="mediaBar" class="media-bar" hidden aria-label="Reference Media Attachments">
+        <div class="media-bar-actions">
+          <button type="button" id="addImagesBtn" hidden title="Upload optional reference images (sketches, photos, drawings)">+ Reference Images</button>
+          <input type="file" id="imageFileInput" class="visually-hidden" accept="image/png,image/jpeg,image/webp,image/gif" multiple aria-label="Upload reference images" />
+          <button type="button" id="addVideoBtn" hidden title="Upload an optional short reference video (warning: uses massive tokens)">+ Reference Video</button>
+          <input type="file" id="videoFileInput" class="visually-hidden" accept="video/mp4,video/webm,video/quicktime,video/mpeg,video/x-msvideo" aria-label="Upload reference video" />
+        </div>
+        <span id="mediaLimitBadge" class="media-cap-badge"></span>
+      </div>
+
+      <div id="videoTokenWarning" class="video-token-warning" role="alert" hidden></div>
+
+      <div id="attachmentList" class="attachment-list" hidden aria-label="Attached Reference Media"></div>
 
       <div class="context-meta">
         <span id="selectionBadge">Selection: none</span>
@@ -727,6 +913,10 @@
       const state = {
         config: {},
         providers: [],
+        activeModelCaps: null,
+        fetchedModelsByProvider: {},
+        attachments: [],
+        nextAttachmentId: 1,
         presets: [],
         printerOptions: { printers: [], materials: [] },
         stagedPlan: null,
@@ -752,6 +942,14 @@
         guidedModeToggle: document.getElementById("guidedModeToggle"),
         includeSummaryToggle: document.getElementById("includeSummaryToggle"),
         attachScreenshotToggle: document.getElementById("attachScreenshotToggle"),
+        mediaBar: document.getElementById("mediaBar"),
+        addImagesBtn: document.getElementById("addImagesBtn"),
+        imageFileInput: document.getElementById("imageFileInput"),
+        addVideoBtn: document.getElementById("addVideoBtn"),
+        videoFileInput: document.getElementById("videoFileInput"),
+        mediaLimitBadge: document.getElementById("mediaLimitBadge"),
+        videoTokenWarning: document.getElementById("videoTokenWarning"),
+        attachmentList: document.getElementById("attachmentList"),
         selectionBadge: document.getElementById("selectionBadge"),
         contextSizeReadout: document.getElementById("contextSizeReadout"),
         settingsDialog: document.getElementById("settingsDialog"),
@@ -822,13 +1020,226 @@
         return state.providers.find((p) => p.id === pid) || null;
       }
 
-      // Enable or disable the vision screenshot checkbox based on the selected provider.
-      function updateVisionToggleState() {
+      function formatFileSize(bytes) {
+        if (!bytes || bytes < 1024) return (bytes || 0) + " B";
+        if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(0) + " KB";
+        return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+      }
+
+      function getEffectiveModelCaps() {
         const provider = getActiveProviderObj();
-        const canVision = Boolean(provider && provider.supports_vision);
-        el.attachScreenshotToggle.disabled = !canVision;
-        if (!canVision) {
+        if (state.activeModelCaps && (!provider || state.activeModelCaps.provider_id === provider.id)) {
+          return state.activeModelCaps;
+        }
+        if (provider && provider.default_capabilities) {
+          return Object.assign({ provider_id: provider.id, model: provider.default_model || "" }, provider.default_capabilities);
+        }
+        return {
+          provider_id: provider ? provider.id : "",
+          model: "",
+          supports_image: Boolean(provider && provider.supports_vision),
+          supports_video: false,
+          max_images: provider && provider.supports_vision ? 10 : 0,
+          max_videos: 0,
+          max_image_mb: provider && provider.supports_vision ? 10 : 0,
+          max_video_mb: 0,
+          image_limit_note: "",
+          video_limit_note: "",
+        };
+      }
+
+      function renderAttachmentList() {
+        const items = state.attachments;
+        if (!items || items.length === 0) {
+          el.attachmentList.hidden = true;
+          el.attachmentList.replaceChildren();
+          return;
+        }
+        el.attachmentList.hidden = false;
+        const nodes = items.map((att) => {
+          const card = document.createElement("div");
+          card.className = "attachment-item" + (att.kind === "video" ? " is-video" : "");
+
+          const thumbCol = document.createElement("div");
+          thumbCol.className = "attachment-thumb-col";
+          if (att.kind === "video") {
+            const vid = document.createElement("video");
+            vid.className = "attachment-thumb";
+            vid.src = att.preview_url;
+            vid.muted = true;
+            vid.playsInline = true;
+            vid.preload = "metadata";
+            thumbCol.appendChild(vid);
+          } else {
+            const img = document.createElement("img");
+            img.className = "attachment-thumb";
+            img.src = att.preview_url;
+            img.alt = "Preview of " + att.filename;
+            thumbCol.appendChild(img);
+          }
+          const meta = document.createElement("div");
+          meta.className = "attachment-meta";
+          meta.title = att.filename + " (" + formatFileSize(att.size_bytes) + ")";
+          meta.textContent = (att.kind === "video" ? "VIDEO · " : "") + formatFileSize(att.size_bytes);
+          thumbCol.appendChild(meta);
+
+          const ctxCol = document.createElement("div");
+          ctxCol.className = "attachment-context-col";
+
+          const head = document.createElement("div");
+          head.className = "attachment-context-head";
+          const lbl = document.createElement("label");
+          const inputId = "att_ctx_" + att.id;
+          lbl.setAttribute("for", inputId);
+          lbl.title = att.filename;
+          lbl.textContent = "Context: " + att.filename;
+
+          const removeBtn = document.createElement("button");
+          removeBtn.type = "button";
+          removeBtn.className = "att-remove-btn danger";
+          removeBtn.setAttribute("aria-label", "Remove " + att.filename);
+          removeBtn.textContent = "Remove";
+          removeBtn.addEventListener("click", () => {
+            state.attachments = state.attachments.filter((x) => x.id !== att.id);
+            updateVisionToggleState();
+          });
+
+          head.appendChild(lbl);
+          head.appendChild(removeBtn);
+
+          const textarea = document.createElement("textarea");
+          textarea.id = inputId;
+          textarea.className = "attachment-context-input";
+          textarea.rows = 2;
+          textarea.value = att.context || "";
+          textarea.placeholder =
+            att.kind === "video"
+              ? "Explain why this video is attached, what motion/part it shows, and how it is relevant..."
+              : "Explain why this image is here, what it shows, and how it is relevant (e.g. 'Side profile — match 25 mm offset')...";
+          textarea.addEventListener("input", () => {
+            att.context = textarea.value;
+          });
+
+          ctxCol.appendChild(head);
+          ctxCol.appendChild(textarea);
+
+          card.appendChild(thumbCol);
+          card.appendChild(ctxCol);
+          return card;
+        });
+        el.attachmentList.replaceChildren(...nodes);
+      }
+
+      // Enable or disable vision screenshot & reference image/video controls based on the active model.
+      function updateVisionToggleState() {
+        const caps = getEffectiveModelCaps();
+        const canImage = Boolean(caps.supports_image);
+        const canVideo = Boolean(caps.supports_video);
+
+        el.attachScreenshotToggle.disabled = !canImage;
+        if (!canImage) {
           el.attachScreenshotToggle.checked = false;
+        }
+
+        // Remove any incompatible attachments if the user switched to a model without that capability.
+        const prevCount = state.attachments.length;
+        state.attachments = state.attachments.filter(
+          (a) => (a.kind === "image" && canImage) || (a.kind === "video" && canVideo)
+        );
+        if (prevCount > state.attachments.length) {
+          addMessage("warning", "Removed incompatible reference media because the newly selected model does not support it.");
+        }
+
+        const imgCount = state.attachments.filter((a) => a.kind === "image").length;
+        const vidCount = state.attachments.filter((a) => a.kind === "video").length;
+
+        el.mediaBar.hidden = !(canImage || canVideo);
+        el.addImagesBtn.hidden = !canImage;
+        el.addVideoBtn.hidden = !canVideo;
+
+        const parts = [];
+        if (canImage) {
+          parts.push("Images: " + imgCount + "/" + (caps.max_images || 10) + " (<=" + (caps.max_image_mb || 10) + " MB)");
+        }
+        if (canVideo) {
+          parts.push("Video: " + vidCount + "/" + (caps.max_videos || 1) + " (<=" + (caps.max_video_mb || 15) + " MB)");
+        }
+        el.mediaLimitBadge.textContent = parts.join(" · ");
+        el.mediaLimitBadge.title = [caps.image_limit_note, caps.video_limit_note].filter(Boolean).join(" | ");
+
+        if (vidCount > 0) {
+          el.videoTokenWarning.hidden = false;
+          el.videoTokenWarning.textContent =
+            "High Token Usage Warning: Video analysis consumes a massive amount of tokens (often 10,000–100,000+ tokens depending on length and resolution). Keep clips short (5–20 s) or use still reference images instead where possible.";
+        } else if (canVideo) {
+          el.videoTokenWarning.hidden = false;
+          el.videoTokenWarning.textContent =
+            "Video-capable model active: uploading video can use a massive amount of tokens for analysis. Prefer short clips or still reference images where possible.";
+        } else {
+          el.videoTokenWarning.hidden = true;
+          el.videoTokenWarning.textContent = "";
+        }
+
+        renderAttachmentList();
+      }
+
+      function handleSelectedMediaFiles(fileList, kind) {
+        if (!fileList || fileList.length === 0) return;
+        const caps = getEffectiveModelCaps();
+        const isVideo = kind === "video";
+        if (isVideo && !caps.supports_video) {
+          addMessage("warning", "The selected model does not support video analysis.");
+          return;
+        }
+        if (!isVideo && !caps.supports_image) {
+          addMessage("warning", "The selected model does not support image analysis.");
+          return;
+        }
+
+        const maxCount = isVideo ? (caps.max_videos || 1) : (caps.max_images || 10);
+        const maxMb = isVideo ? (caps.max_video_mb || 15) : (caps.max_image_mb || 10);
+        const totalCapMb = caps.provider_id === "google_gemini" ? 20 : 50;
+        let currentCount = state.attachments.filter((a) => a.kind === kind).length;
+        let currentTotalBytes = state.attachments.reduce((acc, a) => acc + (a.size_bytes || 0), 0);
+
+        for (const file of Array.from(fileList)) {
+          if (currentCount >= maxCount) {
+            addMessage(
+              "warning",
+              "Limit reached: " + (isVideo ? (caps.video_limit_note || ("up to " + maxCount + " video")) : (caps.image_limit_note || ("up to " + maxCount + " images"))) + "."
+            );
+            break;
+          }
+          if (file.size > maxMb * 1024 * 1024) {
+            addMessage("warning", "Skipped '" + file.name + "': exceeds the " + maxMb + " MB per-file API limit.");
+            continue;
+          }
+          if (currentTotalBytes + file.size > totalCapMb * 1024 * 1024) {
+            addMessage("warning", "Skipped '" + file.name + "': exceeds the " + totalCapMb + " MB combined inline request limit.");
+            continue;
+          }
+          currentCount += 1;
+          currentTotalBytes += file.size;
+
+          const reader = new FileReader();
+          reader.onload = () => {
+            const dataUrl = typeof reader.result === "string" ? reader.result : "";
+            const commaIdx = dataUrl.indexOf(",");
+            const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : "";
+            if (!b64) return;
+            state.attachments.push({
+              id: state.nextAttachmentId++,
+              kind: kind,
+              filename: file.name || (kind + "_" + Date.now()),
+              mime_type: file.type || (isVideo ? "video/mp4" : "image/png"),
+              size_bytes: file.size || 0,
+              data_base64: b64,
+              preview_url: dataUrl,
+              context: "",
+            });
+            updateVisionToggleState();
+          };
+          reader.readAsDataURL(file);
         }
       }
 
@@ -965,15 +1376,30 @@
             select.hidden = true;
             select.setAttribute("aria-label", "Available CAD-suitable models");
             select.addEventListener("change", () => {
-              if (select.value) input.value = select.value;
+              if (select.value) {
+                input.value = select.value;
+                updateSettingsModelCapsPreview(provider.id, select.value);
+              }
             });
             wrap.appendChild(select);
+
+            input.addEventListener("change", () => {
+              updateSettingsModelCapsPreview(provider.id, input.value.trim());
+            });
+
+            const capsPreview = document.createElement("div");
+            capsPreview.id = "modelCapsPreview";
+            capsPreview.className = "hint";
+            capsPreview.style.marginTop = "2px";
+            wrap.appendChild(capsPreview);
 
             const status = document.createElement("div");
             status.id = "modelFetchStatus";
             status.className = "hint";
-            status.textContent = "Filters out image, video, audio, embedding, and moderation models automatically.";
+            status.textContent = "Flags image-capable [Image] and video-capable [Video] models; filters out generators, audio, and embeddings.";
             wrap.appendChild(status);
+
+            updateSettingsModelCapsPreview(provider.id, input.value.trim());
           }
 
           el.providerFieldsContainer.appendChild(wrap);
@@ -1139,6 +1565,7 @@
               statusEl.textContent = data.message || (data.ok ? "Models loaded." : "Could not fetch models.");
             }
             if (selectEl && data.ok && Array.isArray(data.models) && data.models.length > 0) {
+              state.fetchedModelsByProvider[active.id] = data.models;
               const opts = data.models.map((m) => {
                 const opt = document.createElement("option");
                 opt.value = m.id;
@@ -1156,6 +1583,7 @@
                   selectEl.value = data.models[0].id;
                   modelInput.value = data.models[0].id;
                 }
+                updateSettingsModelCapsPreview(active.id, modelInput.value.trim());
               }
             } else if (selectEl) {
               selectEl.hidden = true;
@@ -1168,10 +1596,77 @@
         },
       };
 
+      function renderCapsPreviewText(elNode, caps) {
+        if (!elNode) return;
+        elNode.replaceChildren();
+        if (!caps || (!caps.supports_image && !caps.supports_video)) {
+          elNode.textContent = "Media capabilities: Text-only model (image/video uploads hidden).";
+          return;
+        }
+        const prefix = document.createElement("span");
+        prefix.textContent = "Capabilities: ";
+        elNode.appendChild(prefix);
+        if (caps.supports_image) {
+          const pill = document.createElement("span");
+          pill.className = "cap-pill";
+          pill.textContent = "Image";
+          elNode.appendChild(pill);
+        }
+        if (caps.supports_video) {
+          const vpill = document.createElement("span");
+          vpill.className = "cap-pill video";
+          vpill.textContent = "Video (high tokens)";
+          elNode.appendChild(vpill);
+        }
+        const notes = [caps.image_limit_note, caps.video_limit_note].filter(Boolean).join(" · ");
+        if (notes) {
+          const span = document.createElement("span");
+          span.textContent = " " + notes;
+          elNode.appendChild(span);
+        }
+      }
+
+      function updateSettingsModelCapsPreview(providerId, modelId) {
+        const previewEl = document.getElementById("modelCapsPreview");
+        if (!previewEl) return;
+        const cached = (state.fetchedModelsByProvider[providerId] || []).find((m) => m.id === modelId);
+        if (cached) {
+          renderCapsPreviewText(previewEl, cached);
+          return;
+        }
+        sendToFusion("get_model_capabilities", { provider_id: providerId, model: modelId }).then((res) => {
+          if (res.ok && res.capabilities) {
+            renderCapsPreviewText(previewEl, res.capabilities);
+          }
+        });
+      }
+
       // Wire UI events
       el.providerSelect.addEventListener("change", () => {
-        updateVisionToggleState();
-        sendToFusion("save_settings", { active_provider: el.providerSelect.value });
+        sendToFusion("save_settings", { active_provider: el.providerSelect.value }).then((res) => {
+          if (res.ok && res.active_model_capabilities) {
+            state.activeModelCaps = res.active_model_capabilities;
+          } else {
+            state.activeModelCaps = null;
+          }
+          updateVisionToggleState();
+        });
+      });
+
+      el.addImagesBtn.addEventListener("click", () => {
+        el.imageFileInput.click();
+      });
+      el.imageFileInput.addEventListener("change", () => {
+        handleSelectedMediaFiles(el.imageFileInput.files, "image");
+        el.imageFileInput.value = "";
+      });
+
+      el.addVideoBtn.addEventListener("click", () => {
+        el.videoFileInput.click();
+      });
+      el.videoFileInput.addEventListener("change", () => {
+        handleSelectedMediaFiles(el.videoFileInput.files, "video");
+        el.videoFileInput.value = "";
       });
 
       document.getElementById("openSettingsBtn").addEventListener("click", () => {
@@ -1193,6 +1688,10 @@
         sendToFusion("save_settings", updates).then((res) => {
           if (res.ok) {
             state.config = res.config || state.config;
+            if (res.active_model_capabilities) {
+              state.activeModelCaps = res.active_model_capabilities;
+            }
+            updateVisionToggleState();
             addMessage("system", "Saved local settings to ~/.parma/config.json.");
             el.settingsDialog.close();
           } else {
@@ -1221,7 +1720,24 @@
       function submitChatPrompt() {
         const prompt = el.promptInput.value.trim();
         if (!prompt || el.sendBtn.disabled) return;
-        addMessage("user", prompt);
+
+        const attachmentsPayload = state.attachments.map((att) => ({
+          kind: att.kind,
+          filename: att.filename,
+          mime_type: att.mime_type,
+          data_base64: att.data_base64,
+          context: (att.context || "").trim(),
+        }));
+
+        let displayPrompt = prompt;
+        if (attachmentsPayload.length > 0) {
+          const summaryList = attachmentsPayload
+            .map((a) => (a.kind === "video" ? "[Video] " : "[Image] ") + a.filename + (a.context ? " — " + a.context : ""))
+            .join("\n  ");
+          displayPrompt += "\n\nAttached reference media:\n  " + summaryList;
+        }
+
+        addMessage("user", displayPrompt);
         el.promptInput.value = "";
         el.sendBtn.disabled = true;
 
@@ -1231,8 +1747,12 @@
           review_only: el.reviewOnlyToggle.checked,
           include_summary: el.includeSummaryToggle.checked,
           attach_screenshot: el.attachScreenshotToggle.checked,
+          attachments: attachmentsPayload,
         }).then((ack) => {
-          if (!ack.ok) {
+          if (ack.ok) {
+            state.attachments = [];
+            updateVisionToggleState();
+          } else {
             el.sendBtn.disabled = false;
             addMessage("error", ack.error || "Failed to send message.");
           }
@@ -1242,7 +1762,7 @@
       el.sendBtn.addEventListener("click", submitChatPrompt);
       // Allow Ctrl+Enter (Windows/Linux) or Cmd+Enter (macOS) to submit from the textarea.
       el.promptInput.addEventListener("keydown", (e) => {
-        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        if (!e.isComposing && (e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault();
           submitChatPrompt();
         }
@@ -1526,6 +2046,7 @@
           el.versionLabel.textContent = "v" + (res.state.version || "0.1.0");
           state.config = res.state.config || {};
           state.providers = res.state.providers || [];
+          state.activeModelCaps = res.state.active_model_capabilities || null;
           state.presets = res.state.presets || [];
           state.printerOptions = res.state.printer_options || { printers: [], materials: [] };
           state.stagedPlan = res.state.staged_plan || null;

@@ -34,6 +34,7 @@ class CustomTemplateProvider(BaseProvider):
         system_prompt: str,
         config: Dict[str, Any],
         image_path: Optional[str] = None,
+        attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Send one prompt turn to your custom REST endpoint and parse the JSON plan."""
         endpoint = str(config.get("endpoint_url", "")).strip()

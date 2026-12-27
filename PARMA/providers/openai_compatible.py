@@ -17,7 +17,9 @@ from PARMA.providers.base import (
     build_user_agent,
     encode_image_base64,
     filter_cad_models,
+    format_attachment_context_label,
     http_json_request,
+    normalise_attachments,
     safe_int,
 )
 
@@ -147,7 +149,12 @@ class OpenAICompatibleProvider(BaseProvider):
                 label = str(item.get("name") or mid)
                 raw_models.append({"id": mid, "label": label, "metadata": item})
 
-        return filter_cad_models(raw_models, preferred_default=self.default_model)
+        return filter_cad_models(
+            raw_models,
+            preferred_default=self.default_model,
+            provider_id=self.id,
+            provider_supports_vision=bool(self.supports_vision),
+        )
 
     def send_turn(
         self,
@@ -156,6 +163,7 @@ class OpenAICompatibleProvider(BaseProvider):
         system_prompt: str,
         config: Dict[str, Any],
         image_path: Optional[str] = None,
+        attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Send one chat completion turn and extract a plain-English reply + optional JSON plan."""
         raw_endpoint = config.get("endpoint_url")
@@ -180,26 +188,29 @@ class OpenAICompatibleProvider(BaseProvider):
             context_text = "Current Fusion context (JSON):\n" + json.dumps(context, ensure_ascii=False)
             api_messages.append({"role": "system", "content": context_text})
 
-        encoded_img = encode_image_base64(image_path) if self.supports_vision else None
+        media_items = (
+            normalise_attachments(attachments=attachments, image_path=image_path)
+            if self.supports_vision
+            else []
+        )
+        has_user_attachments = bool(attachments)
         for idx, msg in enumerate(messages):
             role = msg.get("role", "user")
             content = str(msg.get("content", ""))
             is_last_user = idx == len(messages) - 1 and role == "user"
 
-            # Attach the opt-in viewport screenshot only to the latest user message.
-            if is_last_user and encoded_img:
-                api_messages.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": content},
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": f"data:image/png;base64,{encoded_img}"},
-                            },
-                        ],
-                    }
-                )
+            # Attach opt-in viewport screenshot and reference images/videos to the latest user message.
+            if is_last_user and media_items:
+                blocks: List[Dict[str, Any]] = [{"type": "text", "text": content}]
+                for media_idx, item in enumerate(media_items, start=1):
+                    if has_user_attachments or not item.get("is_viewport_screenshot"):
+                        blocks.append({"type": "text", "text": format_attachment_context_label(item, media_idx)})
+                    data_uri = f"data:{item['mime_type']};base64,{item['data_base64']}"
+                    if item.get("kind") == "video":
+                        blocks.append({"type": "video_url", "video_url": {"url": data_uri}})
+                    else:
+                        blocks.append({"type": "image_url", "image_url": {"url": data_uri}})
+                api_messages.append({"role": "user", "content": blocks})
                 continue
 
             api_messages.append({"role": role, "content": content})
