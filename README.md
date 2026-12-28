@@ -29,7 +29,7 @@ PARMA packs a comprehensive parametric CAD, learning, reverse-engineering, and 3
 
 - **Docked HTML Palette & Non-Blocking Bridge:** Uses Fusion's `CustomEvent` bridge (`app.registerCustomEvent` / `app.fireCustomEvent`) and background worker threads so outbound AI HTTP calls, model lookups, and update checks never freeze Fusion.
 - **Proposed Plan Review Card:** Inspect the plan summary, edit User Parameter expressions inline (`name`, `expression`, `unit`, `comment`), view step teaching notes and Fusion menu hints, **Preview Ghost** geometry, **Run Next Step**, **Apply All**, **Check My Model**, or **Cancel**.
-- **39 Allowlisted Parametric CAD Actions:** Full support for User Parameters, Sub-Components, all **8 Autodesk Fusion construction planes**, rich 2D sketching (`rectangle`, `circle`, `line loop`, `slot`, `polygon`, `arc`, `text`, `project geometry`, `distance dimension`), 3D solid modelling (`extrude`, `revolve`, `shell`, `loft`, `sweep`, `hole`, `mirror`, `circular/rectangular patterns`, `split body`, `fillet`, `chamfer`), plus read-only inspection and export helpers.
+- **42 Allowlisted Parametric CAD Actions:** Full support for User Parameters, Sub-Components, all **8 Autodesk Fusion construction planes**, rich **2D & 3D sketching** (`rectangle`, `circle`, `2D/3D open & closed line loop`, `2D/3D fit-point spline`, `2D/3D point`, `slot`, `polygon`, `arc`, `text`, `project geometry`, `include 3D geometry`, `distance dimension`), 3D solid modelling (`extrude`, `revolve`, `shell`, full `loft` with guide rails, centrelines, end conditions, point lofts & closed/surface lofts, `sweep`, `hole`, `mirror`, `circular/rectangular patterns`, `split body`, `fillet`, `chamfer`), plus read-only inspection and export helpers.
 - **Guided "Build It Yourself" Mode & Check My Model:** Displays the exact Fusion toolbar path and plain-English teaching note under every step so you can build the model yourself and click **Check My Model** for live timeline feedback and coaching.
 - **Split to 3D Printer (Feature-Aligned):** Assesses your active model (or analysed mesh) against **10 curated 3D printer profiles + Custom Bed** and **6 filament/resin material profiles**, recommending sensible feature-aligned splits, material-tuned click-together joinery, and automatic mating face labels (`A1 ↔ A1`, `A2 ↔ A2`, etc.).
 - **Mesh to Solid (STL / OBJ Reverse-Engineering):** Pure-stdlib Binary STL, ASCII STL, and Wavefront OBJ analyser (also supports an imported Fusion `MeshBody`). Extracts metric bounding box, volume, surface area, watertightness, dominant planar levels, cylindrical holes/bosses, and Z cross-section slices so the AI can rebuild meshes into native parametric solids.
@@ -65,9 +65,9 @@ Ideal for learning Autodesk Fusion while working alongside AI:
 3. Build the step manually inside Fusion yourself.
 4. Click **Check My Model** on the Plan Review Card. PARMA inspects your live Fusion `model_summary` (parameters, timeline features, sketches, bodies, and feature warnings/errors) in strict read-only mode, verifies whether your manual work matches the staged plan, and coaches you on the exact next step.
 
-### 3. Complete Allowlisted Parametric CAD Actions (39 Actions)
+### 3. Complete Allowlisted Parametric CAD Actions (42 Actions)
 
-PARMA enforces a strict JSON schema allowlist in [`PARMA/core/plan_schema.py`](PARMA/core/plan_schema.py) — **32 mutating CAD actions** (blocked in Review Only mode) and **7 non-mutating inspection/export helpers** (always permitted):
+PARMA enforces a strict JSON schema allowlist in [`PARMA/core/plan_schema.py`](PARMA/core/plan_schema.py) — **35 mutating CAD actions** (blocked in Review Only mode) and **7 non-mutating inspection/export helpers** (always permitted):
 
 #### Parameters & Components
 | Action | Guided Mode Fusion Menu Path | Description |
@@ -87,18 +87,21 @@ PARMA enforces a strict JSON schema allowlist in [`PARMA/core/plan_schema.py`](P
 | `create_tangent_plane_at_point` | `Construct → Tangent Plane at Point` | Plane tangent to a face at a specific vertex/point. |
 | `create_plane_along_path` | `Construct → Plane Along Path` | Plane positioned parametrically along a sketch curve or edge path. |
 
-#### Sketching & Projection
+#### 2D & 3D Sketching & Projection
 | Action | Guided Mode Fusion Menu Path | Description |
 | :--- | :--- | :--- |
-| `create_sketch` | `Create → Create Sketch` | Create a named sketch on an origin plane, face, or construction plane. |
+| `create_sketch` | `Create → Create Sketch` | Create a named 2D or 3D sketch (`is_3d: true`) on an origin plane, face, or construction plane. |
 | `sketch_rectangle_centred` | `Sketch → Create → Rectangle → Center Rectangle` | Draw a parametric centred rectangle. |
 | `sketch_circle` | `Sketch → Create → Circle → Center Diameter Circle (C)` | Draw a parametric centre-diameter circle. |
-| `sketch_line_loop` | `Sketch → Create → Line (L)` | Draw a closed or open multi-point polyline profile. |
+| `sketch_line_loop` | `Sketch → Create → Line (L)` | Draw a closed or open (`closed: false`) 2D `[x, y]` or 3D `[x, y, z]` multi-point polyline. |
+| `sketch_spline` | `Sketch → Create → Spline → Fit Point Spline` | Draw a smooth open or closed 2D `[x, y]` or 3D `[x, y, z]` fit-point spline for loft guide rails, centrelines, and organic curves. |
+| `sketch_point` | `Sketch → Create → Point` | Add a 2D or 3D `SketchPoint` (`x_mm`, `y_mm`, optional `z_mm`) for point-loft apexes and 3D references. |
 | `sketch_slot` | `Sketch → Create → Slot → Center to Center Slot` | Draw a parametric centre-to-centre slot. |
 | `sketch_polygon` | `Sketch → Create → Polygon → Circumscribed Polygon` | Draw a regular polygon with configurable side count and diameter. |
 | `sketch_arc` | `Sketch → Create → Arc → Center Point Arc` | Draw a centre-point arc by start point and sweep angle. |
 | `sketch_text` | `Sketch → Create → Text` | Add sketch text (used for labels, part markings, and A1/A2 split labels). |
-| `project_geometry` | `Sketch → Create → Project / Include → Project (P)` | Project existing edges/faces into a sketch using `entityToken` references. |
+| `project_geometry` | `Sketch → Create → Project / Include → Project (P)` | Project existing edges/faces onto the sketch plane using `entityToken` references. |
+| `include_3d_geometry` | `Sketch → Create → Project / Include → Include 3D Geometry` | Include 3D edges, vertices, or sketch curves directly into a 3D sketch without flattening. |
 | `add_distance_dimension` | `Sketch → Create → Sketch Dimension (D)` | Apply a parameter-linked sketch dimension. |
 
 #### 3D Solid Modelling, Patterns & Modification
@@ -107,7 +110,7 @@ PARMA enforces a strict JSON schema allowlist in [`PARMA/core/plan_schema.py`](P
 | `extrude_profile` | `Solid → Create → Extrude (E)` | Extrude (join, cut, intersect, new body, symmetric) linked to parameters. |
 | `revolve_profile` | `Solid → Create → Revolve` | Revolve a sketch profile around an axis by a parametric angle. |
 | `shell_body` | `Solid → Modify → Shell` | Hollow out a solid body with parametric wall thickness. |
-| `loft_profiles` | `Solid → Create → Loft` | Transition smoothly between two or more sketch profiles. |
+| `loft_profiles` | `Solid → Create → Loft` | Full parametric loft across profiles or 2D/3D apex points with **guide rails** (`guide_rails`) or **centreline** (`centreline`/`centerline`), **start/end continuity conditions** (`free`, `direction`, `tangent`, `curvature`, `sharp`, `point_tangent` with parametric weights & angles), closed loops (`is_closed`), surface lofts (`is_solid: false`), and tangent edge merging (`is_tangent_edges_merged`). |
 | `sweep_profile` | `Solid → Create → Sweep` | Sweep a profile sketch along a guide path sketch. |
 | `create_hole` | `Solid → Create → Hole (H)` | Create parametric holes with diameter and depth linked to parameters. |
 | `mirror_features` | `Solid → Create → Mirror` | Mirror features or bodies across a plane. |
@@ -365,8 +368,8 @@ PARMA/
   core/
     version.py              # Single source of truth for VERSION and REPO_SLUG
     config_store.py         # Local ~/.parma/ config, metric presets, and update cache
-    plan_schema.py          # Strict JSON plan validator, 39-action allowlist, menu hints, safe expression checks
-    builder.py              # Parametric CAD actions, all 8 planes, patterns, holes, shell/revolve/loft/sweep, health checks
+    plan_schema.py          # Strict JSON plan validator, 42-action allowlist, menu hints, safe expression checks
+    builder.py              # Parametric CAD actions, 2D/3D sketching, all 8 planes, full loft, patterns, holes, health checks
     context_reader.py       # Model summary, active selection/entityToken, screenshots, interference, mass/volume
     mesh_analyzer.py        # Pure-stdlib Binary/ASCII STL & Wavefront OBJ analyser for Mesh-to-Solid rebuilds
     printer_splitter.py     # Printer bed & material profiles, feature-aligned split brief, joinery & A1/A2 labels

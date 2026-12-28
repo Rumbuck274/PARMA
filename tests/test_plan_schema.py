@@ -120,7 +120,7 @@ class TestPlanSchema(unittest.TestCase):
             validate_plan(bad_plan)
         joined = " ".join(ctx.exception.errors)
         self.assertIn("missing required field 'name'", joined)
-        self.assertIn("2-element numeric [x, y]", joined)
+        self.assertIn("2- or 3-element numeric [x, y] or [x, y, z]", joined)
 
     def test_extract_plan_from_fenced_json_response(self) -> None:
         raw = (

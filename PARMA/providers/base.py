@@ -80,13 +80,23 @@ PARAMETRIC & CONSTRUCTION PLANE RULES:
 - When reference images or videos are attached with per-file user context notes, study them carefully
   alongside the user's explanations to extract proportions, mating geometry, or design intent before
   proposing your parametric plan.
+- 3D Sketching & Full Loft rules:
+  - For 3D guide rails, centrelines, or spatial paths, create a sketch with "is_3d": true (anchored to "XY") and use
+    sketch_spline (2D [x, y] or 3D [x, y, z] fit-point spline, open/closed), sketch_line_loop (2D/3D points with
+    "closed": false for open polylines), sketch_point (2D/3D point for point-loft apexes), or include_3d_geometry.
+  - loft_profiles supports: ordered "sketches" (sketch names or dicts with sketch/entity_token/profile_index/point_index/
+    end_condition/weight/angle), "guide_rails" (list of 2D/3D curve sketches) OR "centreline" (mutually exclusive),
+    "start_condition"/"end_condition" (free, direction, tangent, curvature, sharp, point_tangent) with
+    start_weight/end_weight/start_angle/end_angle, "is_solid" (true/false), "is_closed" (true/false), and
+    "is_tangent_edges_merged" (true/false).
 - Allowed actions ONLY:
   upsert_parameter, create_component,
   create_offset_plane, create_plane_at_angle, create_tangent_plane, create_midplane,
   create_plane_through_two_edges, create_plane_through_three_points,
   create_tangent_plane_at_point, create_plane_along_path,
   create_sketch, sketch_rectangle_centred, sketch_circle, sketch_line_loop,
-  sketch_slot, sketch_polygon, sketch_arc, sketch_text, project_geometry,
+  sketch_spline, sketch_point, sketch_slot, sketch_polygon, sketch_arc, sketch_text,
+  project_geometry, include_3d_geometry,
   add_distance_dimension, extrude_profile, revolve_profile, shell_body,
   loft_profiles, sweep_profile, create_hole,
   mirror_features, pattern_circular, pattern_rectangular,

@@ -29,11 +29,14 @@ MUTATING_ACTIONS = frozenset(
         "sketch_rectangle_centred",
         "sketch_circle",
         "sketch_line_loop",
+        "sketch_spline",
+        "sketch_point",
         "sketch_slot",
         "sketch_polygon",
         "sketch_arc",
         "sketch_text",
         "project_geometry",
+        "include_3d_geometry",
         "add_distance_dimension",
         "extrude_profile",
         "revolve_profile",
@@ -66,6 +69,19 @@ NON_MUTATING_ACTIONS = frozenset(
 # Complete allowlist of actions accepted by ParametricBuilder.
 ALLOWED_ACTIONS = MUTATING_ACTIONS | NON_MUTATING_ACTIONS
 
+# Valid Autodesk Fusion Loft start/end continuity conditions.
+ALLOWED_LOFT_END_CONDITIONS = frozenset(
+    {
+        "free",
+        "direction",
+        "tangent",
+        "curvature",
+        "smooth",
+        "sharp",
+        "point_tangent",
+    }
+)
+
 # Human-readable Autodesk Fusion toolbar paths for Guided "Build It Yourself" Mode.
 FUSION_MENU_HINTS: Dict[str, str] = {
     "upsert_parameter": "Modify → Change Parameters (fx)",
@@ -82,11 +98,14 @@ FUSION_MENU_HINTS: Dict[str, str] = {
     "sketch_rectangle_centred": "Sketch → Create → Rectangle → Center Rectangle",
     "sketch_circle": "Sketch → Create → Circle → Center Diameter Circle (C)",
     "sketch_line_loop": "Sketch → Create → Line (L)",
+    "sketch_spline": "Sketch → Create → Spline → Fit Point Spline",
+    "sketch_point": "Sketch → Create → Point",
     "sketch_slot": "Sketch → Create → Slot → Center to Center Slot",
     "sketch_polygon": "Sketch → Create → Polygon → Circumscribed Polygon",
     "sketch_arc": "Sketch → Create → Arc → Center Point Arc",
     "sketch_text": "Sketch → Create → Text",
     "project_geometry": "Sketch → Create → Project / Include → Project (P)",
+    "include_3d_geometry": "Sketch → Create → Project / Include → Include 3D Geometry",
     "add_distance_dimension": "Sketch → Create → Sketch Dimension (D)",
     "extrude_profile": "Solid → Create → Extrude (E)",
     "revolve_profile": "Solid → Create → Revolve",
@@ -155,11 +174,14 @@ REQUIRED_STEP_PARAMS: Dict[str, Tuple[str, ...]] = {
     "sketch_rectangle_centred": ("sketch", "width", "height"),
     "sketch_circle": ("sketch", "diameter"),
     "sketch_line_loop": ("sketch", "points"),
+    "sketch_spline": ("sketch", "points"),
+    "sketch_point": ("sketch", "x_mm", "y_mm"),
     "sketch_slot": ("sketch", "length", "width"),
     "sketch_polygon": ("sketch", "sides", "diameter"),
     "sketch_arc": ("sketch", "start_x_mm", "start_y_mm", "sweep_angle"),
     "sketch_text": ("sketch", "text"),
     "project_geometry": ("sketch", "entity_tokens"),
+    "include_3d_geometry": ("sketch", "entity_tokens"),
     "add_distance_dimension": ("sketch", "expression"),
     "extrude_profile": ("sketch", "distance"),
     "revolve_profile": ("sketch", "axis"),
@@ -334,6 +356,10 @@ def validate_step(step: Any, index: int, review_only: bool = False) -> Tuple[Opt
         "countersink_diameter",
         "countersink_angle",
         "text_height",
+        "start_angle",
+        "end_angle",
+        "start_weight",
+        "end_weight",
     )
     for field in expr_fields:
         if field in params and params[field] not in (None, ""):
@@ -346,26 +372,106 @@ def validate_step(step: Any, index: int, review_only: bool = False) -> Tuple[Opt
         _, p_errors = validate_parameter(params, index)
         errors.extend(p_errors)
 
-    if action == "sketch_line_loop":
+    if action in ("sketch_line_loop", "sketch_spline"):
         points = params.get("points")
-        if not isinstance(points, list) or len(points) < 3:
-            errors.append(f"Step #{index + 1} ('sketch_line_loop') requires at least 3 [x, y] points.")
+        default_closed = action == "sketch_line_loop"
+        closed = bool(params.get("closed", default_closed))
+        min_pts = 3 if closed else 2
+        if not isinstance(points, list) or len(points) < min_pts:
+            errors.append(
+                f"Step #{index + 1} ('{action}') requires at least {min_pts} [x, y] or [x, y, z] points."
+            )
         else:
             for pt_idx, pt in enumerate(points):
                 if (
                     not isinstance(pt, (list, tuple))
-                    or len(pt) != 2
-                    or not _is_finite_number(pt[0])
-                    or not _is_finite_number(pt[1])
+                    or len(pt) not in (2, 3)
+                    or not all(_is_finite_number(c) for c in pt)
                 ):
                     errors.append(
-                        f"Step #{index + 1} point #{pt_idx + 1} must be a 2-element numeric [x, y] coordinate."
+                        f"Step #{index + 1} point #{pt_idx + 1} must be a 2- or 3-element numeric [x, y] or [x, y, z] coordinate."
                     )
+
+    if action == "sketch_point":
+        for coord_key in ("x_mm", "y_mm"):
+            if coord_key in params and not _is_finite_number(params[coord_key]):
+                errors.append(
+                    f"Step #{index + 1} ('sketch_point') field '{coord_key}' must be a finite number."
+                )
+        if "z_mm" in params and params["z_mm"] is not None and not _is_finite_number(params["z_mm"]):
+            errors.append(
+                f"Step #{index + 1} ('sketch_point') field 'z_mm' must be a finite number."
+            )
 
     if action == "loft_profiles":
         sketches = params.get("sketches")
         if not isinstance(sketches, list) or len(sketches) < 2:
-            errors.append(f"Step #{index + 1} ('loft_profiles') requires at least 2 sketch names.")
+            errors.append(f"Step #{index + 1} ('loft_profiles') requires at least 2 sketch profiles or sections.")
+        else:
+            for sec_idx, sec in enumerate(sketches):
+                if isinstance(sec, str):
+                    if not sec.strip():
+                        errors.append(
+                            f"Step #{index + 1} ('loft_profiles') section #{sec_idx + 1} name cannot be empty."
+                        )
+                elif isinstance(sec, dict):
+                    has_ref = bool(
+                        str(sec.get("sketch", "")).strip()
+                        or str(sec.get("entity_token", "")).strip()
+                    )
+                    if not has_ref:
+                        errors.append(
+                            f"Step #{index + 1} ('loft_profiles') section #{sec_idx + 1} must specify 'sketch' or 'entity_token'."
+                        )
+                    sec_cond = sec.get("end_condition")
+                    if sec_cond not in (None, "") and str(sec_cond).strip().lower() not in ALLOWED_LOFT_END_CONDITIONS:
+                        errors.append(
+                            f"Step #{index + 1} ('loft_profiles') section #{sec_idx + 1} has unsupported end_condition '{sec_cond}'."
+                        )
+                    for sec_expr_key in ("weight", "angle"):
+                        if sec_expr_key in sec and sec[sec_expr_key] not in (None, ""):
+                            if not is_safe_expression(sec[sec_expr_key]):
+                                errors.append(
+                                    f"Step #{index + 1} ('loft_profiles') section #{sec_idx + 1} has unsafe expression in '{sec_expr_key}'."
+                                )
+                else:
+                    errors.append(
+                        f"Step #{index + 1} ('loft_profiles') section #{sec_idx + 1} must be a sketch name or section object."
+                    )
+
+        for cond_key in ("start_condition", "end_condition"):
+            cond_val = params.get(cond_key)
+            if cond_val not in (None, "") and str(cond_val).strip().lower() not in ALLOWED_LOFT_END_CONDITIONS:
+                errors.append(
+                    f"Step #{index + 1} ('loft_profiles') has unsupported {cond_key} '{cond_val}'."
+                )
+
+        guide_rails = params.get("guide_rails")
+        centreline = params.get("centreline") or params.get("centerline")
+        if guide_rails is not None:
+            if not isinstance(guide_rails, list):
+                errors.append(f"Step #{index + 1} ('loft_profiles') 'guide_rails' must be a list.")
+            else:
+                for rail_idx, rail in enumerate(guide_rails):
+                    if isinstance(rail, str):
+                        if not rail.strip():
+                            errors.append(
+                                f"Step #{index + 1} ('loft_profiles') guide rail #{rail_idx + 1} cannot be empty."
+                            )
+                    elif isinstance(rail, dict):
+                        if not (str(rail.get("sketch", "")).strip() or str(rail.get("entity_token", "")).strip()):
+                            errors.append(
+                                f"Step #{index + 1} ('loft_profiles') guide rail #{rail_idx + 1} must specify 'sketch' or 'entity_token'."
+                            )
+                    else:
+                        errors.append(
+                            f"Step #{index + 1} ('loft_profiles') guide rail #{rail_idx + 1} must be a sketch name or object."
+                        )
+
+        if guide_rails and centreline:
+            errors.append(
+                f"Step #{index + 1} ('loft_profiles') cannot combine 'guide_rails' and 'centreline'/'centerline' in the same loft."
+            )
 
     if errors:
         return None, errors

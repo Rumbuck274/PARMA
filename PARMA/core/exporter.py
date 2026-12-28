@@ -259,16 +259,120 @@ def run(context):
             elif action == "sketch_line_loop":
                 sketch = sketches.get(params.get("sketch"))
                 points = params.get("points", [])
-                if sketch and len(points) >= 3:
+                closed = bool(params.get("closed", True))
+                if sketch and len(points) >= (3 if closed else 2):
                     lines_api = sketch.sketchCurves.sketchLines
-                    pts_3d = [adsk.core.Point3D.create(float(p[0]) / 10.0, float(p[1]) / 10.0, 0) for p in points]
-                    # Chain SketchPoint endpoints so Fusion forms a guaranteed closed profile.
+                    pts_3d = [
+                        adsk.core.Point3D.create(
+                            float(p[0]) / 10.0,
+                            float(p[1]) / 10.0,
+                            float(p[2]) / 10.0 if len(p) >= 3 else 0.0,
+                        )
+                        for p in points
+                    ]
                     first_line = lines_api.addByTwoPoints(pts_3d[0], pts_3d[1])
                     prev_end = first_line.endSketchPoint
                     for pt in pts_3d[2:]:
                         seg = lines_api.addByTwoPoints(prev_end, pt)
                         prev_end = seg.endSketchPoint
-                    lines_api.addByTwoPoints(prev_end, first_line.startSketchPoint)
+                    if closed:
+                        lines_api.addByTwoPoints(prev_end, first_line.startSketchPoint)
+            elif action == "sketch_spline":
+                sketch = sketches.get(params.get("sketch"))
+                points = params.get("points", [])
+                if sketch and len(points) >= 2:
+                    pts = adsk.core.ObjectCollection.create()
+                    for p in points:
+                        pts.add(
+                            adsk.core.Point3D.create(
+                                float(p[0]) / 10.0,
+                                float(p[1]) / 10.0,
+                                float(p[2]) / 10.0 if len(p) >= 3 else 0.0,
+                            )
+                        )
+                    sp = sketch.sketchCurves.sketchFittedSplines.add(pts)
+                    if bool(params.get("closed", False)) and hasattr(sp, "isClosed"):
+                        sp.isClosed = True
+            elif action == "sketch_point":
+                sketch = sketches.get(params.get("sketch"))
+                if sketch:
+                    sketch.sketchPoints.add(
+                        adsk.core.Point3D.create(
+                            float(params.get("x_mm", 0.0)) / 10.0,
+                            float(params.get("y_mm", 0.0)) / 10.0,
+                            float(params.get("z_mm", 0.0) or 0.0) / 10.0,
+                        )
+                    )
+            elif action == "include_3d_geometry":
+                sketch = sketches.get(params.get("sketch"))
+                if sketch and hasattr(sketch, "include"):
+                    for tok in params.get("entity_tokens", []):
+                        found = design.findEntityByToken(str(tok))
+                        if found:
+                            sketch.include(found[0])
+            elif action == "loft_profiles":
+                op_map = {{
+                    "new_body": adsk.fusion.FeatureOperations.NewBodyFeatureOperation,
+                    "join": adsk.fusion.FeatureOperations.JoinFeatureOperation,
+                    "cut": adsk.fusion.FeatureOperations.CutFeatureOperation,
+                    "intersect": adsk.fusion.FeatureOperations.IntersectFeatureOperation,
+                }}
+                op = op_map.get(str(params.get("operation", "new_body")).lower(), adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+                l_input = root.features.loftFeatures.createInput(op)
+                l_input.isSolid = bool(params.get("is_solid", True))
+                l_input.isClosed = bool(params.get("is_closed", False))
+                l_input.isTangentEdgesMerged = bool(params.get("is_tangent_edges_merged", True))
+                secs = []
+                for spec in params.get("sketches", []):
+                    sk_name = spec.get("sketch") if isinstance(spec, dict) else str(spec)
+                    sk = sketches.get(sk_name)
+                    if sk:
+                        ent = sk.profiles.item(int(spec.get("profile_index", 0)) if isinstance(spec, dict) else 0) if sk.profiles.count > 0 else sk.sketchPoints.item(sk.sketchPoints.count - 1)
+                        secs.append((l_input.loftSections.add(ent), spec if isinstance(spec, dict) else {{}}))
+                def _set_cond(sec, cond, wt=None, ang=None):
+                    c = str(cond or "").lower()
+                    w = adsk.core.ValueInput.createByString(str(wt if wt not in (None, "") else "1.0"))
+                    a = adsk.core.ValueInput.createByString(str(ang if ang not in (None, "") else "0 deg"))
+                    if c == "free":
+                        sec.setFreeEndCondition()
+                    elif c == "direction":
+                        sec.setDirectionEndCondition(a, w)
+                    elif c == "tangent":
+                        sec.setTangentEndCondition(w)
+                    elif c in ("curvature", "smooth"):
+                        sec.setSmoothEndCondition(w)
+                    elif c == "sharp":
+                        sec.setPointSharpEndCondition()
+                    elif c == "point_tangent":
+                        sec.setPointTangentEndCondition(w)
+                if secs and not l_input.isClosed:
+                    for sec, sp in secs:
+                        if sp.get("end_condition"):
+                            _set_cond(sec, sp["end_condition"], sp.get("weight"), sp.get("angle"))
+                    if params.get("start_condition"):
+                        _set_cond(secs[0][0], params["start_condition"], params.get("start_weight"), params.get("start_angle"))
+                    if params.get("end_condition"):
+                        _set_cond(secs[-1][0], params["end_condition"], params.get("end_weight"), params.get("end_angle"))
+                def _sk_path(ref):
+                    r_name = ref.get("sketch") if isinstance(ref, dict) else str(ref)
+                    r_sk = sketches.get(r_name)
+                    if not r_sk:
+                        return None
+                    col = adsk.core.ObjectCollection.create()
+                    for ci in range(r_sk.sketchCurves.count):
+                        col.add(r_sk.sketchCurves.item(ci))
+                    return root.features.createPath(col, True) if col.count > 0 else None
+                for rail in params.get("guide_rails", []) or []:
+                    rp = _sk_path(rail)
+                    if rp:
+                        l_input.centerLineOrRails.addRail(rp)
+                cl_ref = params.get("centreline") or params.get("centerline")
+                if cl_ref:
+                    cp = _sk_path(cl_ref)
+                    if cp:
+                        l_input.centerLineOrRails.addCenterLine(cp)
+                last_feature = root.features.loftFeatures.add(l_input)
+                last_feature.name = params.get("name", "PARMA_Loft")
             elif action == "extrude_profile":
                 sketch = sketches.get(params.get("sketch"))
                 profile_idx = int(params.get("profile_index", 0))

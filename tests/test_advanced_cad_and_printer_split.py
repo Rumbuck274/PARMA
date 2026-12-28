@@ -177,6 +177,246 @@ class TestAdvancedCadActions(unittest.TestCase):
         for expected in ("sketch_text", "project", "revolve", "shell", "loft", "sweep", "hole_cb", "mirror", "pat_circ", "pat_rect", "split_body"):
             self.assertIn(expected, kinds)
 
+    def test_3d_sketching_and_full_loft_options(self) -> None:
+        import ast
+        import tempfile
+        from pathlib import Path
+        from PARMA.core.exporter import generate_standalone_script
+
+        adsk_mod = _build_mock_adsk()
+        design = _build_mock_design(design_type=1)
+        recorded = []
+
+        orig_add_sketch = design.rootComponent.sketches.add
+
+        def _enhanced_3d_add_sketch(plane):
+            sk = orig_add_sketch(plane)
+            sk.sketchPoints = _FakeCollection()
+            orig_pts_add = sk.sketchPoints.add
+
+            def _add_pt(pt):
+                px, py, pz = pt if isinstance(pt, tuple) else (pt.x, pt.y, pt.z)
+                p_obj = types.SimpleNamespace(x=px, y=py, z=pz)
+                orig_pts_add(p_obj)
+                recorded.append(("sketch_point", round(px, 3), round(py, 3), round(pz, 3)))
+                return p_obj
+
+            sk.sketchPoints.add = _add_pt
+
+            def _add_spline(pts_col):
+                sp = types.SimpleNamespace(isClosed=False, isConstruction=False, count=pts_col.count)
+                recorded.append(("sketch_spline", pts_col.count))
+                return sp
+
+            sk.sketchCurves.sketchFittedSplines = types.SimpleNamespace(add=_add_spline)
+            sk.sketchCurves.count = 1
+            sk.sketchCurves.item = lambda i: types.SimpleNamespace(isConstruction=False)
+            sk.include = lambda ent: recorded.append(("include_3d", ent))
+            return sk
+
+        design.rootComponent.sketches.add = _enhanced_3d_add_sketch
+        design.findEntityByToken = lambda tok: [f"ENT3D_{tok}"]
+
+        def _make_section(entity):
+            sec = types.SimpleNamespace(entity=entity, cond=None)
+            sec.setFreeEndCondition = lambda: recorded.append(("cond_free",))
+            sec.setDirectionEndCondition = lambda a, w: recorded.append(("cond_dir", a.expression, w.expression))
+            sec.setTangentEndCondition = lambda w: recorded.append(("cond_tan", w.expression))
+            sec.setSmoothEndCondition = lambda w: recorded.append(("cond_curv", w.expression))
+            sec.setPointSharpEndCondition = lambda: recorded.append(("cond_sharp",))
+            sec.setPointTangentEndCondition = lambda w: recorded.append(("cond_pt_tan", w.expression))
+            return sec
+
+        class _LoftSectionCol(_FakeCollection):
+            def add(self, ent):
+                sec = _make_section(ent)
+                super().add(sec)
+                return sec
+
+        def _make_loft_input(op):
+            rails_api = types.SimpleNamespace(
+                addRail=lambda p: recorded.append(("loft_rail", p)),
+                addCenterLine=lambda p: recorded.append(("loft_centreline", p)),
+            )
+            return types.SimpleNamespace(
+                isSolid=True,
+                isClosed=False,
+                isTangentEdgesMerged=True,
+                loftSections=_LoftSectionCol(),
+                centerLineOrRails=rails_api,
+            )
+
+        def _add_loft(inp):
+            recorded.append(("loft_add", inp.loftSections.count, inp.isSolid, inp.isClosed, inp.isTangentEdgesMerged))
+            f = types.SimpleNamespace(name="Loft", healthState=0, errorOrWarningMessage="", bodies=_FakeCollection())
+            design.timeline.advance()
+            return f
+
+        feats = design.rootComponent.features
+        feats.createPath = lambda curves, chained=True: f"PATH_{chained}"
+        feats.loftFeatures = types.SimpleNamespace(createInput=_make_loft_input, add=_add_loft)
+
+        plan = {
+            "title": "3D Sketching and Full Loft Suite",
+            "parameters": [
+                {"name": "loft_angle", "expression": "15 deg", "unit": "deg", "comment": "Loft start takeoff angle"},
+                {"name": "loft_weight", "expression": "1.2", "unit": "ul", "comment": "Loft tangent weight"},
+            ],
+            "steps": [
+                {"id": "sk1", "action": "create_sketch", "params": {"name": "Base_Profile", "plane": "XY"}},
+                {"id": "sk2", "action": "create_sketch", "params": {"name": "Top_Profile", "plane": "XY"}},
+                {"id": "sk3d", "action": "create_sketch", "params": {"name": "Rails_3D", "plane": "XY", "is_3d": True}},
+                {
+                    "id": "ln3d",
+                    "action": "sketch_line_loop",
+                    "params": {
+                        "sketch": "Rails_3D",
+                        "closed": False,
+                        "points": [[10, 0, 0], [15, 5, 25], [8, 0, 50]],
+                    },
+                },
+                {
+                    "id": "sp3d",
+                    "action": "sketch_spline",
+                    "params": {
+                        "sketch": "Rails_3D",
+                        "closed": False,
+                        "points": [[-10, 0, 0], [-14, -4, 25], [-8, 0, 50]],
+                    },
+                },
+                {"id": "inc3d", "action": "include_3d_geometry", "params": {"sketch": "Rails_3D", "entity_tokens": ["edge_3d"]}},
+                {
+                    "id": "lf_rails",
+                    "action": "loft_profiles",
+                    "params": {
+                        "name": "Guided_Duct",
+                        "sketches": ["Base_Profile", "Top_Profile"],
+                        "guide_rails": ["Rails_3D"],
+                        "start_condition": "direction",
+                        "start_angle": "loft_angle",
+                        "start_weight": "loft_weight",
+                        "end_condition": "curvature",
+                        "end_weight": "1.5",
+                        "is_solid": True,
+                        "is_closed": False,
+                        "is_tangent_edges_merged": True,
+                    },
+                },
+                {"id": "sk_apex", "action": "create_sketch", "params": {"name": "Apex_3D", "plane": "XY", "is_3d": True}},
+                {"id": "pt_apex", "action": "sketch_point", "params": {"sketch": "Apex_3D", "x_mm": 0, "y_mm": 0, "z_mm": 60}},
+                {"id": "sk_cl", "action": "create_sketch", "params": {"name": "Spine_3D", "plane": "XY", "is_3d": True}},
+                {
+                    "id": "sp_cl",
+                    "action": "sketch_spline",
+                    "params": {"sketch": "Spine_3D", "points": [[0, 0, 0], [5, 0, 30], [0, 0, 60]]},
+                },
+                {
+                    "id": "lf_cl",
+                    "action": "loft_profiles",
+                    "params": {
+                        "name": "Nosecone_Loft",
+                        "sketches": [
+                            {"sketch": "Base_Profile", "end_condition": "tangent", "weight": "1.0"},
+                            {"sketch": "Apex_3D", "point_index": 0, "end_condition": "point_tangent", "weight": "0.8"},
+                        ],
+                        "centerline": "Spine_3D",
+                    },
+                },
+            ],
+        }
+
+        cleaned = validate_plan(plan)
+        self.assertEqual(cleaned["steps"][4]["fusion_menu"], FUSION_MENU_HINTS["sketch_spline"])
+        self.assertEqual(cleaned["steps"][5]["fusion_menu"], FUSION_MENU_HINTS["include_3d_geometry"])
+        self.assertEqual(cleaned["steps"][8]["fusion_menu"], FUSION_MENU_HINTS["sketch_point"])
+
+        builder = ParametricBuilder(adsk_override=adsk_mod)
+        builder.load_plan(plan)
+        outcome = builder.apply_all(design)
+        self.assertTrue(outcome["ok"], outcome.get("message"))
+        self.assertTrue(outcome["done"])
+
+        self.assertIn(("sketch_spline", 3), recorded)
+        self.assertIn(("include_3d", "ENT3D_edge_3d"), recorded)
+        self.assertIn(("sketch_point", 0.0, 0.0, 6.0), recorded)
+        self.assertIn(("cond_dir", "loft_angle", "loft_weight"), recorded)
+        self.assertIn(("cond_curv", "1.5"), recorded)
+        self.assertIn(("loft_rail", "PATH_True"), recorded)
+        self.assertIn(("cond_tan", "1.0"), recorded)
+        self.assertIn(("cond_pt_tan", "0.8"), recorded)
+        self.assertIn(("loft_centreline", "PATH_True"), recorded)
+
+        # Verify standalone script export produces syntactically valid Python for 3D sketch + full loft plans.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res = generate_standalone_script(cleaned, tmpdir)
+            self.assertTrue(res["ok"])
+            script_src = Path(res["script_path"]).read_text(encoding="utf-8")
+            ast.parse(script_src)
+
+    def test_loft_and_3d_sketch_schema_validation_rules(self) -> None:
+        from PARMA.core.plan_schema import PlanValidationError
+
+        # Cannot combine guide_rails and centreline/centerline in the same loft.
+        with self.assertRaises(PlanValidationError):
+            validate_plan(
+                {
+                    "title": "Bad Loft",
+                    "steps": [
+                        {
+                            "id": "lf_bad",
+                            "action": "loft_profiles",
+                            "params": {
+                                "sketches": ["S1", "S2"],
+                                "guide_rails": ["R1"],
+                                "centreline": "CL1",
+                            },
+                        }
+                    ],
+                }
+            )
+
+        # Invalid end_condition is rejected.
+        with self.assertRaises(PlanValidationError):
+            validate_plan(
+                {
+                    "title": "Bad End Condition",
+                    "steps": [
+                        {
+                            "id": "lf_bad_cond",
+                            "action": "loft_profiles",
+                            "params": {
+                                "sketches": ["S1", "S2"],
+                                "start_condition": "magic_curve",
+                            },
+                        }
+                    ],
+                }
+            )
+
+        # Closed polyline requires >= 3 points, whereas open polyline allows 2 points.
+        with self.assertRaises(PlanValidationError):
+            validate_plan(
+                {
+                    "title": "Too Few Closed Points",
+                    "steps": [
+                        {"id": "ln1", "action": "sketch_line_loop", "params": {"sketch": "S1", "points": [[0, 0], [10, 0]]}}
+                    ],
+                }
+            )
+        ok_open = validate_plan(
+            {
+                "title": "Open 3D Segment",
+                "steps": [
+                    {
+                        "id": "ln2",
+                        "action": "sketch_line_loop",
+                        "params": {"sketch": "S1", "closed": False, "points": [[0, 0, 0], [10, 0, 20]]},
+                    }
+                ],
+            }
+        )
+        self.assertEqual(len(ok_open["steps"]), 1)
+
 
 class TestSplitToPrinter(unittest.TestCase):
     def test_assesses_oversized_model_and_builds_sensible_split_prompt_with_labels(self) -> None:

@@ -450,11 +450,14 @@ class ParametricBuilder:
             "sketch_rectangle_centred": self._action_sketch_rectangle_centred,
             "sketch_circle": self._action_sketch_circle,
             "sketch_line_loop": self._action_sketch_line_loop,
+            "sketch_spline": self._action_sketch_spline,
+            "sketch_point": self._action_sketch_point,
             "sketch_slot": self._action_sketch_slot,
             "sketch_polygon": self._action_sketch_polygon,
             "sketch_arc": self._action_sketch_arc,
             "sketch_text": self._action_sketch_text,
             "project_geometry": self._action_project_geometry,
+            "include_3d_geometry": self._action_include_3d_geometry,
             "add_distance_dimension": self._action_add_distance_dimension,
             "extrude_profile": self._action_extrude_profile,
             "revolve_profile": self._action_revolve_profile,
@@ -884,9 +887,10 @@ class ParametricBuilder:
         }
 
     def _action_create_sketch(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Create a new sketch on XY, XZ, YZ, any named construction plane, or a planar face entityToken."""
+        """Create a new 2D or 3D sketch on XY, XZ, YZ, any named construction plane, or a planar face entityToken."""
         root = design.rootComponent
         plane_spec = str(params.get("plane", "XY"))
+        is_3d = bool(params.get("is_3d", False))
         plane_entity = self._resolve_entity_token(design, params.get("entity_token"))
         if plane_entity is None:
             plane_entity = self._resolve_plane(design, plane_spec, default_xy=True)
@@ -899,12 +903,14 @@ class ParametricBuilder:
         self._sketches[raw_name] = sketch
         self._sketches[full_name] = sketch
         health = inspect_feature_health(sketch, self._adsk)
+        sketch_kind = "3D sketch" if is_3d else "sketch"
         return {
             "ok": not health["error"],
             "action": "create_sketch",
             "name": full_name,
+            "is_3d": is_3d,
             "health": health,
-            "message": f"Created sketch '{full_name}' on {plane_spec}.",
+            "message": f"Created {sketch_kind} '{full_name}' anchored to {plane_spec}.",
         }
 
     def _action_sketch_rectangle_centred(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -976,19 +982,25 @@ class ParametricBuilder:
         }
 
     def _action_sketch_line_loop(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Draw a closed polygon loop by chaining SketchPoint endpoints into a watertight profile."""
+        """Draw a closed or open 2D/3D polyline by chaining SketchPoint endpoints."""
         sketch = self._resolve_sketch(design, str(params["sketch"]))
         points = params["points"]
+        closed = bool(params.get("closed", True))
+        is_construction = bool(params.get("is_construction", False))
         lines_api = sketch.sketchCurves.sketchLines
 
-        # Convert [x_mm, y_mm] coordinates into Fusion Point3D objects in centimetres.
+        # Convert [x_mm, y_mm] or 3D [x_mm, y_mm, z_mm] coordinates into Fusion Point3D objects in centimetres.
         pts_3d = [
-            self._adsk.core.Point3D.create(float(pt[0]) / 10.0, float(pt[1]) / 10.0, 0.0)
+            self._adsk.core.Point3D.create(
+                float(pt[0]) / 10.0,
+                float(pt[1]) / 10.0,
+                float(pt[2]) / 10.0 if len(pt) >= 3 else 0.0,
+            )
             for pt in points
         ]
+        is_3d = any(len(pt) >= 3 and float(pt[2]) != 0.0 for pt in points)
         created_lines = []
-        # Chain consecutive lines using the previous line's endSketchPoint and close onto
-        # first_line.startSketchPoint so Fusion guarantees a closed, extrudable profile.
+        # Chain consecutive lines using the previous line's endSketchPoint so curves stay connected.
         first_line = lines_api.addByTwoPoints(pts_3d[0], pts_3d[1])
         created_lines.append(first_line)
         prev_end = first_line.endSketchPoint
@@ -996,15 +1008,101 @@ class ParametricBuilder:
             seg = lines_api.addByTwoPoints(prev_end, pt)
             created_lines.append(seg)
             prev_end = seg.endSketchPoint
-        closing_seg = lines_api.addByTwoPoints(prev_end, first_line.startSketchPoint)
-        created_lines.append(closing_seg)
+        if closed:
+            closing_seg = lines_api.addByTwoPoints(prev_end, first_line.startSketchPoint)
+            created_lines.append(closing_seg)
 
+        if is_construction:
+            for seg in created_lines:
+                if hasattr(seg, "isConstruction"):
+                    seg.isConstruction = True
+
+        loop_desc = "closed" if closed else "open"
+        dim_desc = "3D" if is_3d else "2D"
         return {
             "ok": True,
             "action": "sketch_line_loop",
             "sketch": sketch.name,
             "segment_count": len(created_lines),
-            "message": f"Added closed {len(created_lines)}-segment line loop to '{sketch.name}'.",
+            "closed": closed,
+            "is_3d": is_3d,
+            "message": f"Added {loop_desc} {dim_desc} {len(created_lines)}-segment polyline to '{sketch.name}'.",
+        }
+
+    def _action_sketch_spline(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Draw a smooth 2D or 3D Fit Point Spline (ideal for loft guide rails, centrelines, and organic profiles)."""
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        points = params["points"]
+        closed = bool(params.get("closed", False))
+        is_construction = bool(params.get("is_construction", False))
+
+        pt_collection = self._adsk.core.ObjectCollection.create()
+        for pt in points:
+            pt_collection.add(
+                self._adsk.core.Point3D.create(
+                    float(pt[0]) / 10.0,
+                    float(pt[1]) / 10.0,
+                    float(pt[2]) / 10.0 if len(pt) >= 3 else 0.0,
+                )
+            )
+        is_3d = any(len(pt) >= 3 and float(pt[2]) != 0.0 for pt in points)
+        spline = sketch.sketchCurves.sketchFittedSplines.add(pt_collection)
+        if closed and hasattr(spline, "isClosed"):
+            spline.isClosed = True
+        if is_construction and hasattr(spline, "isConstruction"):
+            spline.isConstruction = True
+
+        dim_desc = "3D" if is_3d else "2D"
+        return {
+            "ok": True,
+            "action": "sketch_spline",
+            "sketch": sketch.name,
+            "point_count": len(points),
+            "closed": closed,
+            "is_3d": is_3d,
+            "message": f"Added {dim_desc} fit-point spline ({len(points)} points) to '{sketch.name}'.",
+        }
+
+    def _action_sketch_point(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Add a 2D or 3D SketchPoint (used for point-loft apexes and 3D reference vertices)."""
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        x_mm = float(params["x_mm"])
+        y_mm = float(params["y_mm"])
+        z_mm = float(params.get("z_mm", 0.0) or 0.0)
+        pt_3d = self._adsk.core.Point3D.create(x_mm / 10.0, y_mm / 10.0, z_mm / 10.0)
+        sketch.sketchPoints.add(pt_3d)
+        return {
+            "ok": True,
+            "action": "sketch_point",
+            "sketch": sketch.name,
+            "point_mm": [x_mm, y_mm, z_mm],
+            "is_3d": z_mm != 0.0,
+            "message": f"Added sketch point ({x_mm}, {y_mm}, {z_mm}) mm to '{sketch.name}'.",
+        }
+
+    def _action_include_3d_geometry(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Include existing 3D edges, vertices, or sketch curves directly into a 3D sketch without flattening."""
+        sketch = self._resolve_sketch(design, str(params["sketch"]))
+        tokens = params.get("entity_tokens") or []
+        if not isinstance(tokens, list) or not tokens:
+            return {"ok": False, "action": "include_3d_geometry", "message": "Provide at least one entity_token to include."}
+        included = 0
+        for tok in tokens:
+            ent = self._resolve_entity_token(design, tok)
+            if ent is not None:
+                if hasattr(sketch, "include"):
+                    sketch.include(ent)
+                elif hasattr(sketch, "project"):
+                    sketch.project(ent)
+                included += 1
+        if included == 0:
+            return {"ok": False, "action": "include_3d_geometry", "message": "None of the supplied entity_tokens resolved."}
+        return {
+            "ok": True,
+            "action": "include_3d_geometry",
+            "sketch": sketch.name,
+            "included_count": included,
+            "message": f"Included {included} 3D entity reference(s) into '{sketch.name}'.",
         }
 
     def _action_add_distance_dimension(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -1554,31 +1652,236 @@ class ParametricBuilder:
             "message": f"Created shell '{shell.name}' with {direction} wall thickness {thickness_expr}.",
         }
 
+    def _resolve_curve_path(self, design: Any, root: Any, spec: Any) -> Any:
+        """Resolve a sketch name or curve spec into a Fusion Path for loft guide rails/centrelines."""
+        is_chained = True
+        curve_index: Optional[int] = None
+        if isinstance(spec, dict):
+            is_chained = bool(spec.get("chained", True))
+            if spec.get("curve_index") is not None:
+                curve_index = int(spec["curve_index"])
+            if spec.get("entity_token"):
+                ent = self._resolve_entity_token(design, spec["entity_token"])
+                if ent is None:
+                    raise ValueError(f"Guide curve entity_token '{spec['entity_token']}' did not resolve.")
+                try:
+                    return root.features.createPath(ent, is_chained)
+                except TypeError:
+                    return root.features.createPath(ent)
+            sketch_ref = str(spec.get("sketch", ""))
+        else:
+            sketch_ref = str(spec)
+
+        path_sketch = self._resolve_sketch(design, sketch_ref)
+        curves = self._adsk.core.ObjectCollection.create()
+        if hasattr(path_sketch, "sketchCurves"):
+            count = getattr(path_sketch.sketchCurves, "count", 0)
+            if curve_index is not None:
+                if 0 <= curve_index < count:
+                    curves.add(path_sketch.sketchCurves.item(curve_index))
+            else:
+                for idx in range(count):
+                    curve = path_sketch.sketchCurves.item(idx)
+                    if not getattr(curve, "isConstruction", False):
+                        curves.add(curve)
+        if getattr(curves, "count", 0) == 0:
+            raise ValueError(f"Guide sketch '{path_sketch.name}' contains no non-construction curves.")
+        try:
+            return root.features.createPath(curves, is_chained)
+        except TypeError:
+            return root.features.createPath(curves)
+
+    def _apply_loft_end_condition(
+        self,
+        section: Any,
+        condition: str,
+        weight: Any = None,
+        angle: Any = None,
+    ) -> None:
+        """Apply a Fusion LoftSection continuity/end condition (free, direction, tangent, curvature, sharp, point_tangent)."""
+        if section is None or not condition:
+            return
+        cond = str(condition).strip().lower()
+        val_input = self._adsk.core.ValueInput
+        weight_expr = str(weight) if weight not in (None, "") else "1.0"
+        angle_expr = str(angle) if angle not in (None, "") else "0 deg"
+
+        if cond == "free" and hasattr(section, "setFreeEndCondition"):
+            section.setFreeEndCondition()
+        elif cond == "direction" and hasattr(section, "setDirectionEndCondition"):
+            section.setDirectionEndCondition(
+                val_input.createByString(angle_expr),
+                val_input.createByString(weight_expr),
+            )
+        elif cond == "tangent" and hasattr(section, "setTangentEndCondition"):
+            section.setTangentEndCondition(val_input.createByString(weight_expr))
+        elif cond in ("curvature", "smooth") and hasattr(section, "setSmoothEndCondition"):
+            section.setSmoothEndCondition(val_input.createByString(weight_expr))
+        elif cond == "sharp" and hasattr(section, "setPointSharpEndCondition"):
+            section.setPointSharpEndCondition()
+        elif cond == "point_tangent" and hasattr(section, "setPointTangentEndCondition"):
+            section.setPointTangentEndCondition(val_input.createByString(weight_expr))
+
     def _action_loft_profiles(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Loft smoothly across two or more ordered sketch profiles (e.g. on Offset Planes)."""
+        """Loft smoothly across two or more ordered profiles/points with guide rails, centreline, and end conditions."""
         root = design.rootComponent
-        sketch_names = params.get("sketches") or []
+        section_specs = params.get("sketches") or []
         operation = self._resolve_feature_operation(str(params.get("operation", "new_body")))
         lofts = root.features.loftFeatures
         loft_input = lofts.createInput(operation)
-        loft_input.isSolid = bool(params.get("is_solid", True))
 
-        for name in sketch_names:
-            sk = self._resolve_sketch(design, str(name))
-            if getattr(sk.profiles, "count", 0) == 0:
-                return {"ok": False, "action": "loft_profiles", "message": f"Sketch '{sk.name}' has no closed profile to loft."}
-            loft_input.loftSections.add(sk.profiles.item(0))
+        is_solid = bool(params.get("is_solid", True))
+        is_closed = bool(params.get("is_closed", False))
+        is_tangent_merged = bool(params.get("is_tangent_edges_merged", True))
+        loft_input.isSolid = is_solid
+        if hasattr(loft_input, "isClosed"):
+            loft_input.isClosed = is_closed
+        if hasattr(loft_input, "isTangentEdgesMerged"):
+            loft_input.isTangentEdgesMerged = is_tangent_merged
+
+        created_sections: List[Any] = []
+        per_section_specs: List[Dict[str, Any]] = []
+        for raw_spec in section_specs:
+            if isinstance(raw_spec, dict):
+                spec_dict = raw_spec
+                if spec_dict.get("entity_token"):
+                    entity = self._resolve_entity_token(design, spec_dict["entity_token"])
+                    if entity is None:
+                        return {
+                            "ok": False,
+                            "action": "loft_profiles",
+                            "message": f"Loft section entity_token '{spec_dict['entity_token']}' did not resolve.",
+                        }
+                else:
+                    sk = self._resolve_sketch(design, str(spec_dict["sketch"]))
+                    if spec_dict.get("point_index") is not None:
+                        pt_idx = int(spec_dict["point_index"])
+                        pts = getattr(sk, "sketchPoints", None)
+                        if pts is None or pt_idx < 0 or pt_idx >= getattr(pts, "count", 0):
+                            return {
+                                "ok": False,
+                                "action": "loft_profiles",
+                                "message": f"Sketch '{sk.name}' has no sketch point at index {pt_idx}.",
+                            }
+                        entity = pts.item(pt_idx)
+                    else:
+                        prof_idx = int(spec_dict.get("profile_index", 0))
+                        if getattr(sk.profiles, "count", 0) > prof_idx:
+                            entity = sk.profiles.item(prof_idx)
+                        elif getattr(getattr(sk, "sketchPoints", None), "count", 0) > 0:
+                            # Support point-loft apex sketches that contain a 2D/3D SketchPoint instead of a closed profile.
+                            entity = sk.sketchPoints.item(sk.sketchPoints.count - 1)
+                        else:
+                            return {
+                                "ok": False,
+                                "action": "loft_profiles",
+                                "message": f"Sketch '{sk.name}' has no closed profile or sketch point to loft.",
+                            }
+            else:
+                spec_dict = {"sketch": str(raw_spec)}
+                sk = self._resolve_sketch(design, str(raw_spec))
+                if getattr(sk.profiles, "count", 0) > 0:
+                    entity = sk.profiles.item(0)
+                elif getattr(getattr(sk, "sketchPoints", None), "count", 0) > 0:
+                    entity = sk.sketchPoints.item(sk.sketchPoints.count - 1)
+                else:
+                    return {
+                        "ok": False,
+                        "action": "loft_profiles",
+                        "message": f"Sketch '{sk.name}' has no closed profile or sketch point to loft.",
+                    }
+
+            section_obj = loft_input.loftSections.add(entity)
+            created_sections.append(section_obj)
+            per_section_specs.append(spec_dict)
+
+        # Apply per-section or top-level start/end continuity conditions (open lofts).
+        if created_sections and not is_closed:
+            for idx, (sec_obj, spec_dict) in enumerate(zip(created_sections, per_section_specs)):
+                if spec_dict.get("end_condition"):
+                    self._apply_loft_end_condition(
+                        sec_obj,
+                        spec_dict["end_condition"],
+                        weight=spec_dict.get("weight"),
+                        angle=spec_dict.get("angle"),
+                    )
+            if params.get("start_condition") and not per_section_specs[0].get("end_condition"):
+                self._apply_loft_end_condition(
+                    created_sections[0],
+                    str(params["start_condition"]),
+                    weight=params.get("start_weight"),
+                    angle=params.get("start_angle"),
+                )
+            if params.get("end_condition") and not per_section_specs[-1].get("end_condition"):
+                self._apply_loft_end_condition(
+                    created_sections[-1],
+                    str(params["end_condition"]),
+                    weight=params.get("end_weight"),
+                    angle=params.get("end_angle"),
+                )
+
+        # Attach optional guide rails OR centreline (Fusion enforces mutual exclusivity).
+        guide_rails = params.get("guide_rails") or []
+        centreline_spec = params.get("centreline") or params.get("centerline")
+        if guide_rails and centreline_spec:
+            return {
+                "ok": False,
+                "action": "loft_profiles",
+                "message": "Loft cannot combine guide_rails and centreline/centerline in the same feature.",
+            }
+
+        rails_added = 0
+        has_centreline = False
+        if guide_rails:
+            rails_api = getattr(loft_input, "centerLineOrRails", None)
+            if rails_api is None:
+                return {
+                    "ok": False,
+                    "action": "loft_profiles",
+                    "message": "Active Fusion LoftFeatureInput does not expose centerLineOrRails.",
+                }
+            for rail_spec in guide_rails:
+                rail_path = self._resolve_curve_path(design, root, rail_spec)
+                rails_api.addRail(rail_path)
+                rails_added += 1
+        elif centreline_spec:
+            rails_api = getattr(loft_input, "centerLineOrRails", None)
+            if rails_api is None:
+                return {
+                    "ok": False,
+                    "action": "loft_profiles",
+                    "message": "Active Fusion LoftFeatureInput does not expose centerLineOrRails.",
+                }
+            cl_path = self._resolve_curve_path(design, root, centreline_spec)
+            rails_api.addCenterLine(cl_path)
+            has_centreline = True
 
         loft = lofts.add(loft_input)
         loft.name = f"{self._turn_prefix}_{_clean_label(str(params.get('name', 'Loft')), 'Loft')}"
         self._last_feature = loft
         health = inspect_feature_health(loft, self._adsk)
+
+        extras = []
+        if rails_added:
+            extras.append(f"{rails_added} guide rail(s)")
+        if has_centreline:
+            extras.append("centreline")
+        if is_closed:
+            extras.append("closed loop")
+        if not is_solid:
+            extras.append("surface")
+        extra_str = f" with {', '.join(extras)}" if extras else ""
         return {
             "ok": not health["error"],
             "action": "loft_profiles",
             "name": loft.name,
+            "section_count": len(created_sections),
+            "is_solid": is_solid,
+            "is_closed": is_closed,
+            "guide_rails_count": rails_added,
+            "has_centreline": has_centreline,
             "health": health,
-            "message": f"Created loft '{loft.name}' across {len(sketch_names)} sketch profiles.",
+            "message": f"Created loft '{loft.name}' across {len(created_sections)} section(s){extra_str}.",
         }
 
     def _action_sweep_profile(self, design: Any, params: Dict[str, Any]) -> Dict[str, Any]:
